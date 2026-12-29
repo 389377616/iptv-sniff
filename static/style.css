@@ -1814,6 +1814,18 @@ textarea {
     overflow-y: auto;
 }
 
+.available-channels-hint {
+    margin: 8px 0 4px;
+    font-size: 0.85rem;
+    color: #888;
+}
+
+.available-channels-empty {
+    padding: 24px 8px;
+    text-align: center;
+    color: #888;
+}
+
 .available-channel-item {
     display: flex;
     align-items: center;

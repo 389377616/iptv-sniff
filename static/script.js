@@ -3325,11 +3325,21 @@ async function showAddChannelsModal() {
         }
 
         if (allChannelsCache) {
-            const group = allGroups[currentGroupId];
-            const existingChannels = new Set(group.channels || []);
+            // Only channels that do not belong to any group yet can be added:
+            // hide channels already in this group and channels already in other groups.
+            const assignedChannels = new Set();
+            Object.values(allGroups).forEach(g => {
+                (g && g.channels ? g.channels : []).forEach(ip => assignedChannels.add(ip));
+            });
 
             const availableList = document.getElementById('available-channels-list');
             availableList.innerHTML = '';
+
+            // Reset modal selection state each time the picker opens
+            const selectAllCheckbox = document.getElementById('select-all-channels');
+            if (selectAllCheckbox) selectAllCheckbox.checked = false;
+            const searchInput = document.getElementById('channel-search');
+            if (searchInput) searchInput.value = '';
 
             // Convert to entries for iteration
             const channelsEntries = Array.isArray(allChannelsCache)
@@ -3337,7 +3347,7 @@ async function showAddChannelsModal() {
                 : Object.entries(allChannelsCache);
 
             channelsEntries.forEach(([ip, channel]) => {
-                if (existingChannels.has(ip)) return; // Skip already added channels
+                if (assignedChannels.has(ip)) return; // Skip channels already assigned to any group
 
                 const item = document.createElement('div');
                 item.className = 'available-channel-item';
@@ -3378,6 +3388,14 @@ async function showAddChannelsModal() {
                 `;
                 availableList.appendChild(item);
             });
+
+            // Empty state: every channel is already assigned to a group
+            if (!availableList.children.length) {
+                const empty = document.createElement('div');
+                empty.className = 'available-channels-empty';
+                empty.textContent = (typeof i18n !== 'undefined') ? i18n.get('noAvailableChannels') : 'No channels available to add';
+                availableList.appendChild(empty);
+            }
         }
     } catch (error) {
         console.error('Failed to load channels:', error);

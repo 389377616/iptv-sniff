@@ -87,6 +87,8 @@ const translations = {
         selectAll: '全选',
         noGroups: '暂无分组。点击"新建分组"创建一个。',
         noChannels: '此分组暂无频道',
+        noAvailableChannels: '没有可添加的频道（所有频道都已加入分组）',
+        addChannelsHint: '仅显示尚未加入任何分组的频道',
 
         // Settings Tab
         advancedSettingsTitle: '高级设置',
@@ -271,6 +273,8 @@ const translations = {
         selectAll: 'Select All',
         noGroups: 'No groups yet. Click "New Group" to create one.',
         noChannels: 'No channels in this group yet',
+        noAvailableChannels: 'No channels available to add (all channels are already in a group)',
+        addChannelsHint: 'Only channels that are not in any group yet are shown',
 
         // Settings Tab
         advancedSettingsTitle: 'Advanced Settings',
