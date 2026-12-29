@@ -45,10 +45,33 @@ document.getElementById('test-form').addEventListener('submit', async (e) => {
     const baseUrl = document.getElementById('base-url').value;
     const startIp = document.getElementById('start-ip').value;
     const endIp = document.getElementById('end-ip').value;
+    const startPortRaw = (document.getElementById('start-port')?.value || '').trim();
+    const endPortRaw = (document.getElementById('end-port')?.value || '').trim();
 
     // Validate required fields
     if (!baseUrl || !startIp || !endIp) {
         alert('Please fill in all required fields: Base URL, Start IP, and End IP');
+        return;
+    }
+
+    // Port range: only used when base_url contains the {port} placeholder
+    const payload = {
+        base_url: baseUrl,
+        start_ip: startIp,
+        end_ip: endIp
+    };
+    if (baseUrl.includes('{port}')) {
+        const startPort = Number(startPortRaw);
+        const endPort = Number(endPortRaw);
+        if (!startPortRaw || !endPortRaw || !Number.isInteger(startPort) || !Number.isInteger(endPort) ||
+            startPort < 1 || endPort > 65535 || startPort > endPort) {
+            alert(i18n.get('portRangeInvalid') || 'Please enter a valid port range (1-65535, Start Port <= End Port)');
+            return;
+        }
+        payload.start_port = startPort;
+        payload.end_port = endPort;
+    } else if (startPortRaw || endPortRaw) {
+        alert(i18n.get('portPlaceholderRequired') || 'Base URL has no {port} placeholder; leave the port range empty');
         return;
     }
 
@@ -58,11 +81,7 @@ document.getElementById('test-form').addEventListener('submit', async (e) => {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({
-                base_url: baseUrl,
-                start_ip: startIp,
-                end_ip: endIp
-            })
+            body: JSON.stringify(payload)
         });
 
         const data = await response.json();
@@ -77,6 +96,8 @@ document.getElementById('test-form').addEventListener('submit', async (e) => {
 
             // Refresh the test selector to include the new test
             setTimeout(() => loadAllTests(), 500);
+        } else {
+            alert(data.message || 'Failed to start test');
         }
     } catch (error) {
         alert('Failed to start test: ' + error.message);
@@ -281,6 +302,10 @@ async function loadConfig() {
         document.getElementById('base-url').value = config.base_url || '';
         document.getElementById('start-ip').value = config.start_ip || '';
         document.getElementById('end-ip').value = config.end_ip || '';
+        const startPortEl = document.getElementById('start-port');
+        if (startPortEl) startPortEl.value = (config.start_port !== null && config.start_port !== undefined) ? config.start_port : '';
+        const endPortEl = document.getElementById('end-port');
+        if (endPortEl) endPortEl.value = (config.end_port !== null && config.end_port !== undefined) ? config.end_port : '';
 
         // Load FFmpeg configuration (with sensible handling)
         if (config.timeout !== null && config.timeout !== undefined && config.timeout !== '') {
@@ -412,6 +437,12 @@ async function loadConfig() {
 
         const endIpEl = document.getElementById('end-ip');
         if (endIpEl) endIpEl.value = '';
+
+        const startPortEl = document.getElementById('start-port');
+        if (startPortEl) startPortEl.value = '';
+
+        const endPortEl = document.getElementById('end-port');
+        if (endPortEl) endPortEl.value = '';
 
         const timeoutEl = document.getElementById('timeout');
         if (timeoutEl) timeoutEl.value = '';
@@ -570,17 +601,29 @@ function updateResults(results) {
 
     resultsGrid.innerHTML = '';
 
-    // Sort results by IP
+    // Parse "ip" or "ip:port" into numeric parts + port (for sorting)
+    const parseChannelAddress = (value) => {
+        const str = String(value || '');
+        const idx = str.lastIndexOf(':');
+        const hasPort = idx > -1 && /^\d+$/.test(str.slice(idx + 1));
+        const addr = hasPort ? str.slice(0, idx) : str;
+        const port = hasPort ? parseInt(str.slice(idx + 1), 10) : -1;
+        return { parts: addr.split('.').map(Number), port };
+    };
+
+    // Sort results by IP, then by port
     const sortedResults = Object.entries(results).sort((a, b) => {
-        const ipA = a[1].ip.split('.').map(Number);
-        const ipB = b[1].ip.split('.').map(Number);
+        const ipA = parseChannelAddress(a[1].ip).parts;
+        const ipB = parseChannelAddress(b[1].ip).parts;
 
         for (let i = 0; i < 4; i++) {
-            if (ipA[i] !== ipB[i]) {
-                return ipA[i] - ipB[i];
+            const x = ipA[i] || 0;
+            const y = ipB[i] || 0;
+            if (x !== y) {
+                return x - y;
             }
         }
-        return 0;
+        return parseChannelAddress(a[1].ip).port - parseChannelAddress(b[1].ip).port;
     });
 
     // Filter and display results

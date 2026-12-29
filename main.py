@@ -688,25 +688,60 @@ def save_results():
         traceback.print_exc()
 
 
-def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
-    """Test a single IPTV stream using FFmpeg"""
+def make_screenshot_stem(key):
+    """Filesystem-safe filename stem for a channel/test key ('ip' or 'ip:port')."""
+    return str(key).replace('.', '_').replace(':', '_')
+
+
+def split_channel_key(key):
+    """Split a channel key into (ip, port). port is None for legacy ip-only keys."""
+    if isinstance(key, str) and key.count(':') == 1:
+        addr, port = key.rsplit(':', 1)
+        if port.isdigit():
+            return addr, int(port)
+    return key, None
+
+
+def build_stream_url(base_url, ip, port=None):
+    """Fill {ip} and (optionally) {port} placeholders in the base URL template."""
+    url = base_url.replace('{ip}', ip)
+    if port is not None:
+        url = url.replace('{port}', str(port))
+    return url
+
+
+def extract_port_from_url(url):
+    """Best-effort: last ':port' (followed by '/' or end of string) in a URL."""
+    try:
+        import re
+        matches = re.findall(r':(\d+)(?=/|$)', url or '')
+        return matches[-1] if matches else None
+    except Exception:
+        return None
+
+
+def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
+    """Test a single IPTV stream (one IP, optionally one port) using FFmpeg"""
     global test_results  # Declare global at the beginning of function
 
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] test_iptv_stream called: ip={ip}, is_retry={is_retry}")
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] test_iptv_stream called: ip={ip}, port={port}, is_retry={is_retry}")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] base_url template: {base_url}")
 
-    # Replace {ip} placeholder in base_url with actual IP
-    url = base_url.replace('{ip}', ip)
-    ip_key = ip
+    # Replace {ip} (and {port} when a port is being tested) in base_url
+    url = build_stream_url(base_url, ip, port)
+    # Channel/result key: legacy ip-only when no {port} is used, otherwise ip:port
+    ip_key = f"{ip}:{port}" if port is not None else ip
 
     # Log the URL being tested
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {'='*50}")
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Testing Channel IP: {ip}")
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Testing Channel: {ip_key}")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] URL: {url}")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Mode: {'Retry' if is_retry else 'Initial Test'}")
 
     result = {
-        "ip": ip,
+        "ip": ip_key,
+        "address": ip,
+        "port": port,
         "url": url,
         "status": "testing",
         "timestamp": datetime.now().isoformat(),
@@ -746,7 +781,7 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
 
     # Main try block with finally to ensure status update
     try:
-        screenshot_path = os.path.join(SCREENSHOTS_DIR, f"{test_id}_{ip.replace('.', '_')}.jpg")
+        screenshot_path = os.path.join(SCREENSHOTS_DIR, f"{test_id}_{make_screenshot_stem(ip_key)}.jpg")
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Screenshot path: {screenshot_path}")
 
         # Build FFmpeg command
@@ -1041,8 +1076,8 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
 
 
 
-def run_batch_test(base_url, start_ip, end_ip, test_id):
-    """Run batch test for IP range"""
+def run_batch_test(base_url, start_ip, end_ip, test_id, start_port=None, end_port=None):
+    """Run batch test for IP range x port range ({port} placeholder in base_url)"""
     config = load_config()
 
     # Get queue size from config, default to 5
@@ -1055,13 +1090,25 @@ def run_batch_test(base_url, start_ip, end_ip, test_id):
     base = '.'.join(ip_parts[:3])
     start_num = int(ip_parts[3])
     end_num = int(end_ip.split('.')[3])
+    ip_list = [f"{base}.{i}" for i in range(start_num, end_num + 1)]
+
+    # Ports: iterate start_port..end_port only when base_url has a {port} placeholder
+    use_ports = '{port}' in base_url
+    if use_ports:
+        ports = list(range(int(start_port), int(end_port) + 1))
+    else:
+        ports = [None]
+    total_tests = len(ip_list) * len(ports)
 
     print(f"\n{'='*60}")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting batch test")
     print(f"Test ID: {test_id}")
     print(f"Base URL: {base_url}")
     print(f"IP Range: {start_ip} to {end_ip}")
-    print(f"Total IPs: {end_num - start_num + 1}")
+    print(f"Total IPs: {len(ip_list)}")
+    if use_ports:
+        print(f"Port Range: {start_port} to {end_port} ({len(ports)} ports per IP)")
+    print(f"Total Tests: {total_tests}")
     print(f"Queue Size: {queue_size}")
     print(f"{'='*60}\n")
 
@@ -1081,44 +1128,47 @@ def run_batch_test(base_url, start_ip, end_ip, test_id):
         "base_url": base_url,
         "start_ip": start_ip,
         "end_ip": end_ip,
+        "start_port": start_port if use_ports else None,
+        "end_port": end_port if use_ports else None,
         "status": "running",
-        "total": end_num - start_num + 1,
+        "total": total_tests,
         "completed": 0,
         "results": {},
         "start_time": datetime.now().isoformat()
     }
 
-    # Test each IP
+    # Test each IP x port combination (port is None when the template has no {port})
     threads = []
-    for i in range(start_num, end_num + 1):
-        ip = f"{base}.{i}"
-        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting thread for IP: {ip}")
-        thread = threading.Thread(target=test_iptv_stream, args=(base_url, ip, test_id, config))
-        thread.daemon = True  # Make threads daemon so they don't block
-        thread.start()
-        threads.append(thread)
+    for ip in ip_list:
+        for port in ports:
+            label = f"{ip}:{port}" if port is not None else ip
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting thread for: {label}")
+            thread = threading.Thread(target=test_iptv_stream, args=(base_url, ip, test_id, config, False, port))
+            thread.daemon = True  # Make threads daemon so they don't block
+            thread.start()
+            threads.append(thread)
 
-        # Limit concurrent threads to avoid overwhelming the system
-        # Clean up completed threads
-        if len(threads) >= queue_size:
-            # Remove completed threads from list
-            alive_threads = [t for t in threads if t.is_alive()]
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Active threads: {len(alive_threads)}/{queue_size}")
-            threads = alive_threads
+            # Limit concurrent threads to avoid overwhelming the system
+            # Clean up completed threads
+            if len(threads) >= queue_size:
+                # Remove completed threads from list
+                alive_threads = [t for t in threads if t.is_alive()]
+                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Active threads: {len(alive_threads)}/{queue_size}")
+                threads = alive_threads
 
-            # If still at capacity, wait briefly
-            while len(threads) >= queue_size:
-                time.sleep(0.1)
-                threads = [t for t in threads if t.is_alive()]
+                # If still at capacity, wait briefly
+                while len(threads) >= queue_size:
+                    time.sleep(0.1)
+                    threads = [t for t in threads if t.is_alive()]
 
     # Don't wait for all threads to complete - let them run in background
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] All {end_num - start_num + 1} test threads started")
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] All {total_tests} test threads started")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Returning control to Flask - tests running in background")
 
     # Start a monitor thread to check completion
     def monitor_test_completion():
         """Monitor test completion in background"""
-        total_ips = end_num - start_num + 1
+        total_ips = total_tests
 
         while True:
             time.sleep(1)  # Check every second
@@ -1252,28 +1302,51 @@ def handle_scheduled_tasks():
 
 @app.route('/api/test/start', methods=['POST'])
 def start_test():
-    """Start a new batch test"""
-    data = request.json
+    """Start a new batch test (IP range x optional port range via {port} placeholder)"""
+    data = request.json or {}
     base_url = data.get('base_url')
     start_ip = data.get('start_ip')
     end_ip = data.get('end_ip')
+    start_port = data.get('start_port')
+    end_port = data.get('end_port')
 
     # Validate required fields
     if not base_url or not start_ip or not end_ip:
         return jsonify({"status": "error", "message": "Missing required fields: base_url, start_ip, end_ip"}), 400
+
+    use_ports = '{port}' in base_url
+    if use_ports:
+        # {port} placeholder present: start_port/end_port are required integers in 1..65535
+        try:
+            start_port = int(start_port)
+            end_port = int(end_port)
+        except (TypeError, ValueError):
+            return jsonify({"status": "error", "message": "base_url contains {port}: start_port and end_port are required integers"}), 400
+        if not (1 <= start_port <= 65535) or not (1 <= end_port <= 65535):
+            return jsonify({"status": "error", "message": "Port must be between 1 and 65535"}), 400
+        if start_port > end_port:
+            return jsonify({"status": "error", "message": "start_port must not be greater than end_port"}), 400
+    else:
+        # No {port} placeholder: ports are not iterated; reject stray port range input
+        if start_port not in (None, '') or end_port not in (None, ''):
+            return jsonify({"status": "error", "message": "base_url must contain {port} placeholder when start_port/end_port are provided"}), 400
+        start_port = None
+        end_port = None
 
     # Save the user's input to config
     config = load_config()
     config['base_url'] = base_url
     config['start_ip'] = start_ip
     config['end_ip'] = end_ip
+    config['start_port'] = start_port
+    config['end_port'] = end_port
     save_config(config)
 
     # Generate test ID
     test_id = str(uuid.uuid4())
 
     # Start test in background thread (daemon thread so it doesn't block shutdown)
-    thread = threading.Thread(target=run_batch_test, args=(base_url, start_ip, end_ip, test_id))
+    thread = threading.Thread(target=run_batch_test, args=(base_url, start_ip, end_ip, test_id, start_port, end_port))
     thread.daemon = True
     thread.start()
 
@@ -1293,27 +1366,39 @@ def get_test_status(test_id):
 @app.route('/api/test/retry', methods=['POST'])
 def retry_test():
     """Retry a failed test"""
-    data = request.json
+    data = request.json or {}
     test_id = data.get('test_id')
     ip = data.get('ip')
 
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Retry request for IP: {ip}, Test ID: {test_id}")
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Retry request for channel: {ip}, Test ID: {test_id}")
 
     # No lock needed for reading
     if test_id not in test_results:
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Error: Test ID {test_id} not found")
         return jsonify({"error": "Test not found"}), 404
 
+    results = test_results[test_id].get("results", {})
+    base_url = test_results[test_id]["base_url"]
+    existing = results.get(ip, {})
+    # 'ip' may be a legacy ip key or an "ip:port" key
+    addr = existing.get("address") or ip
+    port = existing.get("port")
+    if port is None and '{port}' in base_url:
+        parsed_addr, parsed_port = split_channel_key(ip)
+        if parsed_port is not None:
+            addr, port = parsed_addr, parsed_port
+        else:
+            port = test_results[test_id].get("start_port")
+    if '{port}' in base_url and port is None:
+        return jsonify({"status": "error", "message": "Cannot determine port to retry"}), 400
+
     # Get the original URL from the failed result
-    if ip in test_results[test_id]["results"]:
-        original_url = test_results[test_id]["results"][ip].get("url", "")
+    if ip in results:
+        original_url = existing.get("url", "")
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Found original URL: {original_url}")
-        # Simply use the base_url from the test data with {ip} placeholder
-        base_url = test_results[test_id]["base_url"]
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Using base_url: {base_url}")
     else:
         # Fallback: construct base_url from saved base_url
-        base_url = test_results[test_id]["base_url"]
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Using base_url from test: {base_url}")
         # Ensure base_url has proper format
         if '{ip}' not in base_url:
@@ -1328,10 +1413,10 @@ def retry_test():
 
     try:
         # Run test in background thread with is_retry=True
-        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting retry thread for {ip}")
-        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Thread args: base_url={base_url}, ip={ip}, test_id={test_id}, config={config}")
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting retry thread for {addr}:{port if port is not None else ''}")
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Thread args: base_url={base_url}, ip={addr}, port={port}, test_id={test_id}")
 
-        thread = threading.Thread(target=test_iptv_stream, args=(base_url, ip, test_id, config, True))
+        thread = threading.Thread(target=test_iptv_stream, args=(base_url, addr, test_id, config, True, port))
         thread.daemon = True  # Make thread daemon so it doesn't block shutdown
         thread.start()
 
@@ -1372,7 +1457,7 @@ def delete_test_history(test_id):
                 screenshot_paths.append(os.path.join(screenshots_dir, screenshot_filename))
 
             # Method 2: Construct filename based on naming pattern
-            expected_filename = f"{test_id}_{ip.replace('.', '_')}.jpg"
+            expected_filename = f"{test_id}_{make_screenshot_stem(ip)}.jpg"
             screenshot_paths.append(os.path.join(screenshots_dir, expected_filename))
 
             # Try to delete using both possible paths
@@ -1766,7 +1851,7 @@ def upload_channel_logo():
 
     # Save logo with IP-based filename
     ext = os.path.splitext(file.filename)[1] or '.png'
-    filename = f"{ip.replace('.', '_')}{ext}"
+    filename = f"{make_screenshot_stem(ip)}{ext}"
     filepath = os.path.join(logos_dir, filename)
     file.save(filepath)
 
@@ -2191,9 +2276,13 @@ def generate_m3u_content(use_external_url=False):
         if url:
             # Replace with external base URL if requested
             if use_external_url and external_base_url:
-                # Simply replace {ip} in external_base_url with the IP from channels table
+                # Replace {ip} (and {port} when the key is "ip:port") in external_base_url
                 if '{ip}' in external_base_url:
-                    url = external_base_url.replace('{ip}', ip)
+                    key_ip, key_port = split_channel_key(ip)
+                    url = external_base_url.replace('{ip}', key_ip)
+                    if '{port}' in url:
+                        port_str = str(key_port) if key_port is not None else (extract_port_from_url(channel.get('url', '')) or '')
+                        url = url.replace('{port}', port_str)
 
             # Build EXTINF line with all available metadata
             extinf_parts = ["#EXTINF:-1"]
@@ -2384,7 +2473,7 @@ def test_channel_connectivity():
                 except:
                     timeout = 30
 
-            screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{ip.replace('.', '_')}.jpg")
+            screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{make_screenshot_stem(ip)}.jpg")
 
             # Build FFmpeg command for full stream test
             cmd = ["ffmpeg", "-y"]
@@ -2758,7 +2847,7 @@ def test_channel_connectivity_sync():
             except:
                 timeout = 30
 
-        screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{ip.replace('.', '_')}.jpg")
+        screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{make_screenshot_stem(ip)}.jpg")
 
         # Build FFmpeg command
         cmd = ["ffmpeg", "-y"]

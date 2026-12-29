@@ -44,7 +44,7 @@
                 <form id="test-form">
                     <div class="form-group">
                         <label for="base-url" data-i18n="baseUrl">Base URL:</label>
-                        <input type="text" id="base-url" value="" placeholder="http://192.168.31.2:6666/rtp/{ip}:7777">
+                        <input type="text" id="base-url" value="" placeholder="http://192.168.31.2:6666/rtp/{ip}:{port}">
                         <small data-i18n="baseUrlHint">The base URL for IPTV streams (use {ip} as placeholder for IP address)</small>
                     </div>
 
@@ -57,6 +57,18 @@
                         <div class="form-group">
                             <label for="end-ip" data-i18n="endIp">End IP:</label>
                             <input type="text" id="end-ip" value="" placeholder="111.111.111.256">
+                        </div>
+                    </div>
+
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label for="start-port" data-i18n="startPort">Start Port:</label>
+                            <input type="number" id="start-port" value="" min="1" max="65535" placeholder="9800">
+                        </div>
+
+                        <div class="form-group">
+                            <label for="end-port" data-i18n="endPort">End Port:</label>
+                            <input type="number" id="end-port" value="" min="1" max="65535" placeholder="9810">
                         </div>
                     </div>
 
