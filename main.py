@@ -612,8 +612,15 @@ def parse_markdown_channels(content):
 
 
 def update_channel_library(ip, result):
-    """Update channel library with test result (both successful and failed)"""
+    """Update channel library with a successful test result.
+
+    Failed stream tests are discarded and must never create or update a channel.
+    """
     global tv_channels
+
+    if result.get('status') == 'failed':
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Skipping channel library update for failed test: {ip}")
+        return
 
     # No lock needed for dictionary update - Python GIL handles this
     # Update or add channel (newer result overwrites older)
@@ -672,10 +679,85 @@ def update_channel_library(ip, result):
 def load_results():
     """Load test results from database"""
     try:
-        return db.get_all_results()
+        data = db.get_all_results()
     except Exception as e:
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Error loading results: {str(e)}")
         return {}
+    try:
+        # Legacy cleanup: failed results are no longer kept and tests left "running"
+        # by a previous process (container restart) have no worker threads anymore.
+        stats = purge_failed_test_results(data)
+        if stats['removed_failed'] or stats['dropped_testing'] or stats['settled_tests']:
+            # Persist the cleaned history right away
+            db.save_results(copy.deepcopy(data))
+    except Exception as e:
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Error purging loaded results: {str(e)}")
+    return data
+
+
+def purge_failed_test_results(data=None):
+    """Drop failed results from test history (in place) and settle interrupted tests.
+
+    - Every entry whose status == 'failed' is removed from every test's results.
+    - Tests still marked 'running' were left behind by a previous process (no worker
+      threads survive a restart): drop their stale 'testing' entries and mark them
+      'completed' so the UI stops polling forever.
+
+    Returns a stats dict: {'removed_failed', 'dropped_testing', 'settled_tests'}.
+    """
+    target = test_results if data is None else data
+    removed_failed = 0
+    dropped_testing = 0
+    settled_tests = []
+    if not isinstance(target, dict):
+        return {'removed_failed': 0, 'dropped_testing': 0, 'settled_tests': []}
+    for test_id, test in target.items():
+        if not isinstance(test, dict):
+            continue
+        results_map = test.get('results')
+        if not isinstance(results_map, dict):
+            results_map = None
+        if results_map is not None:
+            failed_keys = [k for k, r in results_map.items() if isinstance(r, dict) and r.get('status') == 'failed']
+            for k in failed_keys:
+                del results_map[k]
+            removed_failed += len(failed_keys)
+        if test.get('status') == 'running':
+            if results_map is not None:
+                stale_keys = [k for k, r in results_map.items() if isinstance(r, dict) and r.get('status') == 'testing']
+                for k in stale_keys:
+                    del results_map[k]
+                dropped_testing += len(stale_keys)
+            test['status'] = 'completed'
+            settled_tests.append(test_id)
+    if removed_failed or dropped_testing or settled_tests:
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Purged test results: removed {removed_failed} failed, dropped {dropped_testing} stale testing, settled {len(settled_tests)} interrupted test(s) {settled_tests}")
+    return {'removed_failed': removed_failed, 'dropped_testing': dropped_testing, 'settled_tests': settled_tests}
+
+
+def purge_failed_channels():
+    """Remove legacy channels that were created by failed stream tests.
+
+    Only channels with test_status == 'failed' AND connectivity == 'failed' are removed;
+    user/imported channels and connectivity 'online'/'offline' channels are kept.
+    The doomed list is printed before deletion. Returns the list of removed keys.
+    """
+    global tv_channels
+    doomed = [
+        k for k, c in tv_channels.items()
+        if isinstance(c, dict) and c.get('test_status') == 'failed' and c.get('connectivity') == 'failed'
+    ]
+    if not doomed:
+        return []
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Removing {len(doomed)} channel(s) created by failed tests:")
+    for k in doomed:
+        c = tv_channels.get(k, {})
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   - {k} | name={c.get('name', '')!r} | url={c.get('url', '')} | test_status={c.get('test_status')} | connectivity={c.get('connectivity')}")
+    for k in doomed:
+        del tv_channels[k]
+    save_channels()
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Removed {len(doomed)} failed-test channel(s) from library")
+    return doomed
 
 
 def save_results():
@@ -1056,16 +1138,20 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
             # Ensure we have valid test_results before updating
             if test_id in test_results and "results" in test_results[test_id]:
                 # No lock needed for dictionary updates
-                test_results[test_id]["results"][ip_key] = result
+                if result["status"] == "failed":
+                    # Failed tests are discarded: keep no result record and never touch the channel library
+                    test_results[test_id]["results"].pop(ip_key, None)
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Failed test discarded (not recorded): {ip_key}")
+                else:
+                    test_results[test_id]["results"][ip_key] = result
+                    # Update channel library only for successful tests
+                    update_channel_library(ip_key, result)
                 # Only increment completed count if not a retry
                 if not is_retry:
                     test_results[test_id]["completed"] += 1
                 # Save immediately to update UI
                 save_results()
                 print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Results saved to file")
-
-                # Update channel library for all results (both successful and failed)
-                update_channel_library(ip_key, result)
             else:
                 print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] WARNING: Cannot save result - test_id {test_id} not found")
         except Exception as e:
@@ -1191,7 +1277,9 @@ def run_batch_test(base_url, start_ip, end_ip, test_id, start_port=None, end_por
             if completed >= total_ips:
                 test_results[test_id]["status"] = "completed"
                 total_success = sum(1 for r in test_results[test_id]["results"].values() if r["status"] == "success")
-                total_failed = sum(1 for r in test_results[test_id]["results"].values() if r["status"] == "failed")
+                # Failed results are discarded (not stored), so derive the count from progress
+                total_tested = max(completed, total_success)
+                total_failed = max(0, total_tested - total_success)
 
                 # Save results
                 save_results()
@@ -1199,10 +1287,10 @@ def run_batch_test(base_url, start_ip, end_ip, test_id, start_port=None, end_por
                 print(f"\n{'='*60}")
                 print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] BATCH TEST COMPLETED")
                 print(f"Test ID: {test_id}")
-                print(f"Total Tested: {total_success + total_failed}")
+                print(f"Total Tested: {total_tested}")
                 print(f"Success: {total_success} ✓")
-                print(f"Failed: {total_failed} ✗")
-                print(f"Success Rate: {(total_success / (total_success + total_failed) * 100) if (total_success + total_failed) > 0 else 0:.1f}%")
+                print(f"Failed (discarded, not recorded): {total_failed} ✗")
+                print(f"Success Rate: {(total_success / total_tested * 100) if total_tested > 0 else 0:.1f}%")
                 print(f"{'='*60}\n")
                 break
 
@@ -3261,6 +3349,8 @@ if __name__ == '__main__':
     test_results = load_results()
     tv_channels = load_channels()
     groups = load_groups()
+    # One-time legacy cleanup: failed stream tests no longer produce records or channels
+    purge_failed_channels()
 
     # Initialize scheduled tasks
     init_scheduled_tasks()

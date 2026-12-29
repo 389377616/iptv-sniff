@@ -223,8 +223,8 @@ document.getElementById('config-form').addEventListener('submit', async (e) => {
     }
 });
 
-// Function to update filter button counts
-function updateFilterButtonCounts(total, success, testing, failed) {
+// Function to update filter button counts (failed results are discarded and have no button)
+function updateFilterButtonCounts(total, success, testing) {
     document.querySelectorAll('.filter-btn').forEach(btn => {
         const filter = btn.dataset.filter;
         if (filter === 'all') {
@@ -233,8 +233,6 @@ function updateFilterButtonCounts(total, success, testing, failed) {
             btn.textContent = `Success (${success})`;
         } else if (filter === 'testing') {
             btn.textContent = `Testing (${testing})`;
-        } else if (filter === 'failed') {
-            btn.textContent = `Failed (${failed})`;
         }
     });
 }
@@ -536,7 +534,6 @@ function updateResults(results) {
 
     // Calculate counts for each status and resolution
     let successCount = 0;
-    let failedCount = 0;
     let testingCount = 0;
     let totalCount = 0;
 
@@ -546,6 +543,8 @@ function updateResults(results) {
     let resolution720Count = 0;
 
     for (const result of Object.values(results)) {
+        // Failed results are discarded by the server; ignore any legacy entries still in flight
+        if (result.status === 'failed') continue;
         totalCount++;
         if (result.status === 'success') {
             successCount++;
@@ -568,12 +567,11 @@ function updateResults(results) {
                 }
             }
         }
-        else if (result.status === 'failed') failedCount++;
         else if (result.status === 'testing') testingCount++;
     }
 
     // Update filter button text with counts
-    updateFilterButtonCounts(totalCount, successCount, testingCount, failedCount);
+    updateFilterButtonCounts(totalCount, successCount, testingCount);
 
     // Update resolution filter counts
     updateResolutionFilterCounts(successCount, resolution4kCount, resolution1080Count, resolution720Count);
@@ -628,6 +626,11 @@ function updateResults(results) {
 
     // Filter and display results
     for (const [key, result] of sortedResults) {
+        // Failed results are never shown in test results (discarded by the server)
+        if (result.status === 'failed') {
+            continue;
+        }
+
         // Status filter
         if (currentFilter !== 'all' && result.status !== currentFilter) {
             continue;
