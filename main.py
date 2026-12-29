@@ -88,7 +88,7 @@ def test_channel_connectivity_simple(ip):
 
     try:
         config = load_config()
-        timeout = config.get("timeout") or 10
+        timeout = config.get("timeout") or 30
         if isinstance(timeout, str):
             timeout = int(timeout)
 
@@ -750,12 +750,12 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Screenshot path: {screenshot_path}")
 
         # Build FFmpeg command
-        timeout = config.get("timeout") or 10  # Use 10 if timeout is None or empty
+        timeout = config.get("timeout") or 30  # Use 10 if timeout is None or empty
         if isinstance(timeout, str):
             try:
                 timeout = int(timeout)
             except:
-                timeout = 10
+                timeout = 30
         custom_params = config.get("custom_params", "")
 
         cmd = ["ffmpeg", "-y"]
@@ -766,9 +766,12 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
         # Add network timeout and analysis parameters BEFORE input
         # These must come before -i flag
         cmd.extend([
-            "-analyzeduration", "3000000",  # 3 seconds to analyze stream
-            "-probesize", "5000000"  # 5MB probe size
+            "-analyzeduration", "10000000",  # [MODIFIED] 10 seconds to analyze stream
+            "-probesize", "50000000",        # [MODIFIED] 50MB probe size
         ])
+
+        # [MODIFIED] Force skip non-key frames BEFORE input to avoid decoding garbage
+        cmd.extend(["-skip_frame", "nokey"])
 
         # Add RTP-specific timeout if it's an RTP URL
         if "rtp" in url.lower():
@@ -833,11 +836,11 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
             cmd.extend([
                 "-frames:v", "1",  # Capture 1 frame
                 "-q:v", "1",       # Highest quality
-                "-vf", "yadif",    # Deinterlace
+                "-vsync", "0",     # [MODIFIED] Raw video sync
                 "-f", "image2",
                 screenshot_path
             ])
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Using 4K capture mode (no scaling)")
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Using 4K capture mode (skip_frame nokey)")
         else:
             cmd.extend([
                 "-frames:v", "1",  # Capture only 1 frame (first frame)
@@ -2373,12 +2376,12 @@ def test_channel_connectivity():
             return {"ip": ip, "connectivity": "offline", "timestamp": tv_channels[ip]['timestamp'], "message": "No URL"}
 
         try:
-            timeout = config.get("timeout") or 10
+            timeout = config.get("timeout") or 30
             if isinstance(timeout, str):
                 try:
                     timeout = int(timeout)
                 except:
-                    timeout = 10
+                    timeout = 30
 
             screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{ip.replace('.', '_')}.jpg")
 
@@ -2390,9 +2393,12 @@ def test_channel_connectivity():
 
             # Add network timeout and analysis parameters BEFORE input
             cmd.extend([
-                "-analyzeduration", "3000000",  # 3 seconds to analyze stream
-                "-probesize", "5000000"  # 5MB probe size
+                "-analyzeduration", "10000000",  # [MODIFIED] 10 seconds to analyze stream
+                "-probesize", "50000000",        # [MODIFIED] 50MB probe size
             ])
+
+            # [MODIFIED] Force skip non-key frames BEFORE input
+            cmd.extend(["-skip_frame", "nokey"])
 
             # Add RTP-specific timeout if it's an RTP URL
             if "rtp" in url.lower():
@@ -2451,11 +2457,11 @@ def test_channel_connectivity():
                 cmd.extend([
                     "-frames:v", "1",
                     "-q:v", "1",
-                    "-vf", "yadif",
+                    "-vsync", "0", # [MODIFIED] Raw video sync for 4K
                     "-f", "image2",
                     screenshot_path
                 ])
-                print(f"[Connectivity Test] Using 4K capture mode (no scaling)")
+                print(f"[Connectivity Test] Using 4K capture mode (skip_frame nokey)")
             else:
                 cmd.extend([
                     "-frames:v", "1",
@@ -2743,12 +2749,12 @@ def test_channel_connectivity_sync():
         return jsonify({"status": "success", "result": {"ip": ip, "connectivity": "offline", "timestamp": tv_channels[ip]['timestamp'], "message": "No URL"}})
 
     try:
-        timeout = config.get("timeout") or 10
+        timeout = config.get("timeout") or 30
         if isinstance(timeout, str):
             try:
                 timeout = int(timeout)
             except:
-                timeout = 10
+                timeout = 30
 
         screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{ip.replace('.', '_')}.jpg")
 
@@ -2759,9 +2765,12 @@ def test_channel_connectivity_sync():
         cmd.extend(["-timeout", str(timeout * 1000000)])
 
         cmd.extend([
-            "-analyzeduration", "3000000",
-            "-probesize", "5000000"
+            "-analyzeduration", "10000000",  # [MODIFIED] 10 seconds
+            "-probesize", "50000000",        # [MODIFIED] 50MB
         ])
+
+        # [MODIFIED] Force skip non-key frames
+        cmd.extend(["-skip_frame", "nokey"])
 
         if "rtp" in url.lower():
             cmd.extend(["-rw_timeout", str(timeout * 1000000)])
@@ -2805,8 +2814,9 @@ def test_channel_connectivity_sync():
 
         if is_4k:
             # For 4K streams, capture first frame without scaling (keep original resolution)
-            cmd.extend(["-frames:v", "1", "-q:v", "1", "-vf", "yadif", "-f", "image2", screenshot_path])
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Using 4K capture mode (no scaling)")
+            # [MODIFIED] Use -vsync 0 and skip_frame
+            cmd.extend(["-frames:v", "1", "-q:v", "1", "-vsync", "0", "-f", "image2", screenshot_path])
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Using 4K capture mode (skip_frame nokey)")
             sys.stdout.flush()
         else:
             # For standard streams, scale to 1080p
@@ -3109,6 +3119,10 @@ def recognize_channels():
                     elif 'content' in result and isinstance(result['content'], str):
                         # Alternative format
                         channel_name = result['content'].strip()
+
+                    # [MODIFIED] Clean up channel name (remove bounding box tokens from GLM-4V)
+                    if channel_name and channel_name != "未知频道":
+                        channel_name = channel_name.replace("<|begin_of_box|>", "").replace("<|end_of_box|>", "").strip()
 
                     print(f"[AI Recognition] Extracted channel name for {ip}: {channel_name}")
 
