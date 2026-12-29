@@ -750,7 +750,7 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Screenshot path: {screenshot_path}")
 
         # Build FFmpeg command
-        timeout = config.get("timeout") or 30  # Use 10 if timeout is None or empty
+        timeout = config.get("timeout") or 30  # Default to 30 if timeout is None or empty
         if isinstance(timeout, str):
             try:
                 timeout = int(timeout)
@@ -836,7 +836,8 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False):
             cmd.extend([
                 "-frames:v", "1",  # Capture 1 frame
                 "-q:v", "1",       # Highest quality
-                "-vsync", "0",     # [MODIFIED] Raw video sync
+                "-vf", "yadif",    # Deinterlace
+                "-fps_mode", "passthrough",  # [MODIFIED] Raw video sync
                 "-f", "image2",
                 screenshot_path
             ])
@@ -2457,7 +2458,8 @@ def test_channel_connectivity():
                 cmd.extend([
                     "-frames:v", "1",
                     "-q:v", "1",
-                    "-vsync", "0", # [MODIFIED] Raw video sync for 4K
+                    "-vf", "yadif",
+                    "-fps_mode", "passthrough",  # [MODIFIED] Raw video sync for 4K
                     "-f", "image2",
                     screenshot_path
                 ])
@@ -2814,8 +2816,8 @@ def test_channel_connectivity_sync():
 
         if is_4k:
             # For 4K streams, capture first frame without scaling (keep original resolution)
-            # [MODIFIED] Use -vsync 0 and skip_frame
-            cmd.extend(["-frames:v", "1", "-q:v", "1", "-vsync", "0", "-f", "image2", screenshot_path])
+            # [MODIFIED] Use -fps_mode passthrough and skip_frame
+            cmd.extend(["-frames:v", "1", "-q:v", "1", "-vf", "yadif", "-fps_mode", "passthrough", "-f", "image2", screenshot_path])
             print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Using 4K capture mode (skip_frame nokey)")
             sys.stdout.flush()
         else:
