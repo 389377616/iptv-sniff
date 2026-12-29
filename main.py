@@ -875,10 +875,18 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
                 timeout = 30
         custom_params = config.get("custom_params", "")
 
+        # For raw multicast (udp:// / rtp://) a live source sends packets continuously,
+        # so a few seconds of complete silence means there is no source: fail fast
+        # instead of waiting the full timeout for the first packet. HTTP(S) relays keep
+        # the full configured timeout because the upstream may need time to start.
+        first_packet_timeout = timeout
+        if url.lower().startswith(("udp://", "rtp://", "udp:", "rtp:")):
+            first_packet_timeout = min(timeout, 6)
+
         cmd = ["ffmpeg", "-y"]
 
         # Add timeout parameter for network streams (in microseconds)
-        cmd.extend(["-timeout", str(timeout * 1000000)])
+        cmd.extend(["-timeout", str(first_packet_timeout * 1000000)])
 
         # Add network timeout and analysis parameters BEFORE input
         # These must come before -i flag
@@ -893,7 +901,7 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
         # Add RTP-specific timeout if it's an RTP URL
         if "rtp" in url.lower():
             # For RTP, we can use -rw_timeout (in microseconds)
-            cmd.extend(["-rw_timeout", str(timeout * 1000000)])
+            cmd.extend(["-rw_timeout", str(first_packet_timeout * 1000000)])
 
         # Add custom parameters if specified (like hardware acceleration)
         if custom_params and custom_params.strip():
@@ -906,74 +914,26 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
             except Exception as e:
                 print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Error parsing custom params: {e}")
 
-        # For 4K streams, we need to read more data before capturing
-        # First, probe the stream to detect resolution
-        probe_cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-analyzeduration", "5000000",  # 5 seconds for 4K streams
-            "-probesize", "10000000",       # 10MB probe size for 4K
-            "-t", "3",  # Probe for 3 seconds
-            "-i", url,
-            "-f", "null",
-            "-"
-        ]
-
-        # Quick probe to detect resolution
-        detected_resolution = None
-        is_4k = False
-        try:
-            probe_process = subprocess.Popen(
-                probe_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True
-            )
-            probe_stdout, probe_stderr = probe_process.communicate(timeout=8)
-
-            # Parse resolution from probe
-            if probe_stderr:
-                import re
-                resolution_pattern = r'Stream.*Video.*\s(\d{3,4}x\d{3,4})'
-                match = re.search(resolution_pattern, probe_stderr)
-                if match:
-                    detected_resolution = match.group(1)
-                    width, height = map(int, detected_resolution.split('x'))
-                    is_4k = width >= 3840  # 4K or higher
-                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Detected resolution: {detected_resolution} (4K: {is_4k})")
-        except Exception as e:
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Probe failed, using default settings: {e}")
-
         # Add input URL
         cmd.extend(["-i", url])
 
-        # For 4K streams, capture first frame without scaling (keep original resolution)
-        # For other streams, capture the first frame and scale to 1080p
-        if is_4k:
-            cmd.extend([
-                "-frames:v", "1",  # Capture 1 frame
-                "-q:v", "1",       # Highest quality
-                "-vf", "yadif",    # Deinterlace
-                "-fps_mode", "passthrough",  # [MODIFIED] Raw video sync
-                "-f", "image2",
-                screenshot_path
-            ])
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Using 4K capture mode (skip_frame nokey)")
-        else:
-            cmd.extend([
-                "-frames:v", "1",  # Capture only 1 frame (first frame)
-                "-q:v", "1",       # Highest quality (1-31, lower is better)
-                "-vf", "yadif",    # Deinterlace for clearer image
-                "-s", "1920x1080", # Full HD resolution for better OCR
-                "-f", "image2",
-                screenshot_path
-            ])
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Using standard capture mode (1080p scaled)")
+        # Capture the first frame and scale to 1080p. The capture itself reports the
+        # real input resolution, so the old pre-probe (one extra ffmpeg run per port
+        # just to guess 4K) is gone; 4K streams get a native re-capture after success.
+        cmd.extend([
+            "-frames:v", "1",  # Capture only 1 frame (first frame)
+            "-q:v", "1",       # Highest quality (1-31, lower is better)
+            "-vf", "yadif",    # Deinterlace for clearer image
+            "-s", "1920x1080", # Full HD resolution for better OCR
+            "-f", "image2",
+            screenshot_path
+        ])
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Using standard capture mode (1080p scaled; native 4K re-capture on success)")
 
         # Log the FFmpeg command
         cmd_str = ' '.join(cmd)
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] FFmpeg command: {cmd_str}")
-        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Timeout: {timeout}s")
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Timeout: {timeout}s (first-packet/io timeout: {first_packet_timeout}s)")
 
         # Execute FFmpeg with timeout
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Executing FFmpeg...")
@@ -995,6 +955,7 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
 
                 # Parse resolution from ffmpeg output - REQUIRED for success
                 resolution = None
+                parsed_width = 0
                 if stderr:
                     # Look for Stream info in ffmpeg stderr
                     import re
@@ -1006,6 +967,7 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
                         # Validate resolution - must not be 0x0 or invalid
                         width, height = map(int, resolution.split('x'))
                         if width > 0 and height > 0:
+                            parsed_width = width
                             result["resolution"] = resolution
                             print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Resolution detected: {resolution}")
                         else:
@@ -1018,91 +980,151 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✓ SUCCESS: Channel {ip} captured successfully")
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Time taken: {elapsed_time:.2f} seconds")
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Screenshot saved: {screenshot_path}")
+                    # Native-resolution screenshot for 4K streams (best effort). The old
+                    # pre-probe selected this mode up front; now it only runs once the
+                    # stream is known to be alive, so dead ports pay nothing for it.
+                    if parsed_width >= 3840:
+                        try:
+                            native_cmd = []
+                            skip_scale = False
+                            for part in cmd:
+                                if skip_scale:
+                                    skip_scale = False
+                                    continue
+                                if part == "-s":
+                                    skip_scale = True
+                                    continue
+                                native_cmd.append(part)
+                            native_tmp = screenshot_path + ".native.jpg"
+                            native_cmd[-1] = native_tmp
+                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   4K stream detected, re-capturing at native resolution...")
+                            native_process = subprocess.Popen(native_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                            try:
+                                native_process.communicate(timeout=timeout)
+                                if native_process.returncode == 0 and os.path.exists(native_tmp):
+                                    os.replace(native_tmp, screenshot_path)
+                                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K screenshot saved")
+                                else:
+                                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture failed, keeping 1080p screenshot")
+                            except subprocess.TimeoutExpired:
+                                native_process.kill()
+                                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture timed out, keeping 1080p screenshot")
+                            finally:
+                                if os.path.exists(native_tmp):
+                                    try:
+                                        os.remove(native_tmp)
+                                    except Exception:
+                                        pass
+                        except Exception as native_error:
+                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture error, keeping 1080p screenshot: {native_error}")
                 else:
                     result["status"] = "failed"
                     result["error"] = "No resolution detected"
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ FAILED: Channel {ip} - No resolution detected")
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Screenshot was captured but no video resolution found")
             else:
-                # First attempt failed, try just probing the stream
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Screenshot failed, trying stream probe with ffmpeg -i...")
-
-                # Second fallback: just check if stream is accessible
-                probe_cmd = [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-analyzeduration", "10000000",  # 10 seconds for better detection
-                    "-probesize", "20000000",  # 20MB for better detection
-                ]
-
-                # Add timeout for RTP/UDP
-                if "rtp" in url.lower() or "udp" in url.lower():
-                    probe_cmd.extend(["-timeout", str(timeout * 2000000)])  # Double timeout
-
-                # Just probe the input
-                probe_cmd.extend(["-i", url])
-
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Probe command: {' '.join(probe_cmd)}")
-
-                try:
-                    probe_process = subprocess.Popen(
-                        probe_cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        universal_newlines=True
-                    )
-
-                    probe_stdout, probe_stderr = probe_process.communicate(timeout=15)
-
-                    # Combine stdout and stderr for checking (FFmpeg may output to either)
-                    combined_output = (probe_stdout or "") + (probe_stderr or "")
-
-                    # Check if we got stream information in either output
-                    # Look for "Stream #" and "Video:" or "Input #" which indicates successful stream detection
-                    # Note: ffmpeg -i returns exit code 1 even when successful (no output file specified)
-                    # So we check the output content instead of return code
-                    if combined_output and (("Stream #" in combined_output and "Video:" in combined_output) or
-                                            ("Input #" in combined_output and ("Duration:" in combined_output or "mpegts" in combined_output))):
-                        # Stream is accessible, even though screenshot failed
-                        result["status"] = "success"
-                        result["error"] = None
-                        result["note"] = "Stream accessible but screenshot failed"
-
-                        # Try to get resolution from probe
-                        import re
-                        resolution_pattern = r'Stream.*Video.*?(\d{3,4}x\d{3,4})'
-                        match = re.search(resolution_pattern, combined_output)
-                        if match:
-                            result["resolution"] = match.group(1)
-                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Resolution detected: {match.group(1)}")
-
-                        # Also check for codec info
-                        if "hevc" in combined_output.lower():
-                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Codec: HEVC/H.265")
-                        elif "h264" in combined_output.lower():
-                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Codec: H.264")
-
-                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✓ SUCCESS (probe): Channel {ip} is accessible (no screenshot)")
-                    else:
-                        # Stream really is not accessible
-                        result["status"] = "failed"
-                        result["error"] = "Stream not accessible"
-                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ FAILED: Channel {ip} is not accessible")
-
-                        # Log what we got for debugging
-                        if combined_output:
-                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Probe output: {combined_output[:200]}...")
-
-                except (subprocess.TimeoutExpired, Exception) as probe_error:
-                    # Even probe failed
+                # Capture failed. If ffmpeg clearly could not open the input at all
+                # (dead port / refused / invalid data / silence), a second probe would
+                # fail the same way, so skip it: dead ports cost one ffmpeg run, not three.
+                capture_output = (stderr or "") + (stdout or "")
+                input_error_markers = (
+                    "Error opening input",
+                    "Invalid data found when processing input",
+                    "Connection refused",
+                    "No route to host",
+                    "Network is unreachable",
+                    "Failed to resolve hostname",
+                    "Server returned 4",
+                    "Server returned 5",
+                    "Connection timed out",
+                    "Operation timed out",
+                )
+                if any(marker in capture_output for marker in input_error_markers):
                     result["status"] = "failed"
-                    result["error"] = "Failed to probe stream"
-                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ FAILED: Channel {ip} probe failed")
-                    if hasattr(locals().get('probe_process'), 'kill'):
-                        try:
-                            probe_process.kill()
-                        except:
-                            pass
+                    result["error"] = "Stream not accessible"
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ FAILED: Channel {ip} is not accessible (input could not be opened, fallback probe skipped)")
+                    if capture_output.strip():
+                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Capture output: {capture_output.strip()[:200]}...")
+                else:
+                    # First attempt failed for another reason, try just probing the stream
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Screenshot failed, trying stream probe with ffmpeg -i...")
+
+                    # Second fallback: just check if stream is accessible
+                    probe_cmd = [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-analyzeduration", "10000000",  # 10 seconds for better detection
+                        "-probesize", "20000000",  # 20MB for better detection
+                    ]
+
+                    # Add timeout for RTP/UDP
+                    if "rtp" in url.lower() or "udp" in url.lower():
+                        probe_cmd.extend(["-timeout", str(first_packet_timeout * 1000000)])
+
+                    # Just probe the input
+                    probe_cmd.extend(["-i", url])
+
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Probe command: {' '.join(probe_cmd)}")
+
+                    try:
+                        probe_process = subprocess.Popen(
+                            probe_cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            universal_newlines=True
+                        )
+
+                        probe_stdout, probe_stderr = probe_process.communicate(timeout=15)
+
+                        # Combine stdout and stderr for checking (FFmpeg may output to either)
+                        combined_output = (probe_stdout or "") + (probe_stderr or "")
+
+                        # Check if we got stream information in either output
+                        # Look for "Stream #" and "Video:" or "Input #" which indicates successful stream detection
+                        # Note: ffmpeg -i returns exit code 1 even when successful (no output file specified)
+                        # So we check the output content instead of return code
+                        if combined_output and (("Stream #" in combined_output and "Video:" in combined_output) or
+                                                ("Input #" in combined_output and ("Duration:" in combined_output or "mpegts" in combined_output))):
+                            # Stream is accessible, even though screenshot failed
+                            result["status"] = "success"
+                            result["error"] = None
+                            result["note"] = "Stream accessible but screenshot failed"
+
+                            # Try to get resolution from probe
+                            import re
+                            resolution_pattern = r'Stream.*Video.*?(\d{3,4}x\d{3,4})'
+                            match = re.search(resolution_pattern, combined_output)
+                            if match:
+                                result["resolution"] = match.group(1)
+                                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Resolution detected: {match.group(1)}")
+
+                            # Also check for codec info
+                            if "hevc" in combined_output.lower():
+                                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Codec: HEVC/H.265")
+                            elif "h264" in combined_output.lower():
+                                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Codec: H.264")
+
+                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✓ SUCCESS (probe): Channel {ip} is accessible (no screenshot)")
+                        else:
+                            # Stream really is not accessible
+                            result["status"] = "failed"
+                            result["error"] = "Stream not accessible"
+                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ FAILED: Channel {ip} is not accessible")
+
+                            # Log what we got for debugging
+                            if combined_output:
+                                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Probe output: {combined_output[:200]}...")
+
+                    except (subprocess.TimeoutExpired, Exception) as probe_error:
+                        # Even probe failed
+                        result["status"] = "failed"
+                        result["error"] = "Failed to probe stream"
+                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ FAILED: Channel {ip} probe failed")
+                        if hasattr(locals().get('probe_process'), 'kill'):
+                            try:
+                                probe_process.kill()
+                            except:
+                                pass
 
         except subprocess.TimeoutExpired:
             elapsed_time = time.time() - start_time
