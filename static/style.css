@@ -325,6 +325,28 @@ textarea {
     font-size: 0.9rem;
 }
 
+.export-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.export-format-select {
+    padding: 8px 10px;
+    font-size: 0.9rem;
+    border: 1px solid #cbd5e0;
+    border-radius: 6px;
+    background: #fff;
+    color: #2d3748;
+    cursor: pointer;
+}
+
+.export-format-select:focus {
+    outline: none;
+    border-color: #667eea;
+    box-shadow: 0 0 0 2px rgba(102, 126, 234, 0.2);
+}
+
 .btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;

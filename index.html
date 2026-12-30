@@ -24,6 +24,10 @@
                     <a id="net-url-link" href="" target="_blank" style="color: #ffffff; text-decoration: underline; font-size: 14px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block;">Loading...</a>
                 </div>
                 <div style="display: flex; align-items: center;">
+                    <span style="color: #ffffff; font-size: 14px; min-width: 50px; text-align: right; margin-right: 5px;">TXT:</span>
+                    <a id="txt-url-link" href="" target="_blank" style="color: #ffffff; text-decoration: underline; font-size: 14px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block;">Loading...</a>
+                </div>
+                <div style="display: flex; align-items: center;">
                     <span style="color: #ffffff; font-size: 14px; min-width: 50px; text-align: right; margin-right: 5px;">EPG:</span>
                     <a id="epg-url-link" href="" target="_blank" style="color: #ffffff; text-decoration: underline; font-size: 14px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block;">Loading...</a>
                 </div>
@@ -135,7 +139,14 @@
                         <button id="check-duplicates-btn" class="btn btn-warning btn-small">
                             <span>🔍</span> <span data-i18n="checkDuplicates">检测重复</span>
                         </button>
-                        <button id="export-channels-btn" class="btn btn-success btn-small" data-i18n="exportM3u">Export M3U</button>
+                        <div class="export-controls">
+                            <select id="export-format-select" class="export-format-select" title="Export format">
+                                <option value="m3u" data-i18n="formatM3u">M3U</option>
+                                <option value="txt" data-i18n="formatTxt">TXT</option>
+                                <option value="txt-grouped" data-i18n="formatTxtGrouped">TXT (grouped)</option>
+                            </select>
+                            <button id="export-channels-btn" class="btn btn-success btn-small" data-i18n="exportChannels">Export</button>
+                        </div>
                         <span id="channels-count" style="margin-left: 15px; color: #667eea; font-weight: 600;"></span>
                     </div>
                 </div>

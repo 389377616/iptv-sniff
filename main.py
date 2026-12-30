@@ -92,6 +92,10 @@ INPUT_ERROR_MARKERS = (
 # contention between concurrent workers); a retry avoids false "offline" verdicts.
 CONNECTIVITY_RETRY_DELAY = 1.5
 
+# Header used by the grouped TXT export for channels that belong to no group.
+# Typical live-IPTV shells show this as a group tab named "ungrouped".
+UNGROUPED_TXT_HEADER = '未分组'
+
 
 def first_packet_timeout_for(url, timeout):
     """Timeout for the first packet / socket I/O.
@@ -2407,8 +2411,6 @@ def generate_m3u_content(use_external_url=False):
     config = load_config()
     epg_url = config.get('epg_url', '')
     epg_public_url = config.get('epg_public_url', '') or epg_url
-    base_url = config.get('base_url', '')
-    external_base_url = config.get('external_base_url', '')
 
     # Build M3U header with EPG URL if configured
     if epg_public_url:
@@ -2416,86 +2418,14 @@ def generate_m3u_content(use_external_url=False):
     else:
         m3u_content = "#EXTM3U\n\n"
 
-    # Filter: Only export channels with connectivity='online'
-    filtered_list = []
-    for ip, channel in tv_channels.items():
-        connectivity = channel.get('connectivity', 'untested')
-        if connectivity == 'online':
-            filtered_list.append((ip, channel))
-
-    # Sort channels using the SAME logic as frontend list
-    # Sorting rules:
-    # 1. Group sort order (grouped channels first, sorted by group order)
-    # 2. Manual channel order within the group (drag & drop in group management)
-    # 3. Resolution (higher resolution first)
-    # 4. Channel name (natural sorting for names with numbers)
-    # 5. Test status (test_status='failed' channels go to the bottom)
-    def sort_key(item):
-        ip, channel = item
-
-        # 1. Group sort order + 2. manual channel order within that group
-        #    (get the group with minimum sort_order among all groups this channel belongs to)
-        min_sort_order = 9999
-        channel_index = 9999
-        for group_id, group in groups.items():
-            group_channels = group.get('channels', [])
-            if ip in group_channels:
-                sort_order = group.get('sort_order', 9999)
-                if sort_order < min_sort_order:
-                    min_sort_order = sort_order
-                    channel_index = group_channels.index(ip)
-
-        # 3. Resolution (descending - higher resolution first)
-        resolution = channel.get('resolution', '')
-        resolution_width = 0
-        if resolution:
-            try:
-                resolution_width = -int(resolution.split('x')[0])
-            except:
-                resolution_width = 0
-
-        # 4. Channel name (empty names go last within same group)
-        # Use natural sorting for names with numbers (e.g., CCTV1, CCTV2, CCTV11)
-        name = channel.get('name', '').strip()
-        if not name:
-            name_order = (1, [])  # Empty names go last
-        else:
-            # Split name into text and number parts for natural sorting
-            import re
-            parts = re.split(r'(\d+)', name.lower())
-            # Convert numeric parts to integers for proper sorting
-            sorted_parts = []
-            for part in parts:
-                if part.isdigit():
-                    sorted_parts.append((0, int(part)))  # (0, num) for numbers
-                else:
-                    sorted_parts.append((1, part))  # (1, str) for text
-            name_order = (0, sorted_parts)  # Names with content come first
-
-        # 5. Test status - failed tests go last
-        test_status = channel.get('test_status', 'success')
-        test_status_order = 1 if test_status == 'failed' else 0
-
-        return (min_sort_order, channel_index, resolution_width, name_order, test_status_order)
-
-    sorted_list = sorted(filtered_list, key=sort_key)
-
-    # Generate M3U content
-    for ip, channel in sorted_list:
-        name = channel.get('name', 'Unknown')
-        url = channel.get('url', '')
+    # Shared channel set / ordering with the TXT export
+    for entry in collect_export_channels(use_external_url=use_external_url):
+        channel = entry['channel']
+        name = entry['name']
+        url = entry['url']
+        group = entry['group']
 
         if url:
-            # Replace with external base URL if requested
-            if use_external_url and external_base_url:
-                # Replace {ip} (and {port} when the key is "ip:port") in external_base_url
-                if '{ip}' in external_base_url:
-                    key_ip, key_port = split_channel_key(ip)
-                    url = external_base_url.replace('{ip}', key_ip)
-                    if '{port}' in url:
-                        port_str = str(key_port) if key_port is not None else (extract_port_from_url(channel.get('url', '')) or '')
-                        url = url.replace('{port}', port_str)
-
             # Build EXTINF line with all available metadata
             extinf_parts = ["#EXTINF:-1"]
 
@@ -2503,15 +2433,6 @@ def generate_m3u_content(use_external_url=False):
             tvg_id = channel.get('tvg_id', '')
             if tvg_id:
                 extinf_parts.append(f'tvg-id="{tvg_id}"')
-
-            # Use group from channel data, or find from groups
-            group = channel.get('group', '')
-            if not group:
-                # Check if channel is in any group
-                for group_id, group_data in groups.items():
-                    if ip in group_data.get('channels', []):
-                        group = group_data['name']
-                        break
 
             if group:
                 extinf_parts.append(f'group-title="{group}"')
@@ -2539,18 +2460,218 @@ def generate_m3u_content(use_external_url=False):
     return m3u_content
 
 
-@app.route('/api/channels/export')
-def export_channels():
-    """Export ONLINE channels as M3U file (download)"""
-    m3u_content = generate_m3u_content()
+def _playlist_sort_key(item):
+    """Sort key shared by every playlist export (same order as the frontend channel list).
+
+    Sorting rules:
+    1. Group sort order (grouped channels first, sorted by group order)
+    2. Manual channel order within the group (drag & drop in group management)
+    3. Resolution (higher resolution first)
+    4. Channel name (natural sorting for names with numbers)
+    5. Test status (test_status='failed' channels go to the bottom)
+    """
+    ip, channel = item
+
+    # 1. Group sort order + 2. manual channel order within that group
+    #    (get the group with minimum sort_order among all groups this channel belongs to)
+    min_sort_order = 9999
+    channel_index = 9999
+    for group_id, group in groups.items():
+        group_channels = group.get('channels', [])
+        if ip in group_channels:
+            sort_order = group.get('sort_order', 9999)
+            if sort_order < min_sort_order:
+                min_sort_order = sort_order
+                channel_index = group_channels.index(ip)
+
+    # 3. Resolution (descending - higher resolution first)
+    resolution = channel.get('resolution', '')
+    resolution_width = 0
+    if resolution:
+        try:
+            resolution_width = -int(resolution.split('x')[0])
+        except:
+            resolution_width = 0
+
+    # 4. Channel name (empty names go last within same group)
+    # Use natural sorting for names with numbers (e.g., CCTV1, CCTV2, CCTV11)
+    name = channel.get('name', '').strip()
+    if not name:
+        name_order = (1, [])  # Empty names go last
+    else:
+        # Split name into text and number parts for natural sorting
+        import re
+        parts = re.split(r'(\d+)', name.lower())
+        # Convert numeric parts to integers for proper sorting
+        sorted_parts = []
+        for part in parts:
+            if part.isdigit():
+                sorted_parts.append((0, int(part)))  # (0, num) for numbers
+            else:
+                sorted_parts.append((1, part))  # (1, str) for text
+        name_order = (0, sorted_parts)  # Names with content come first
+
+    # 5. Test status - failed tests go last
+    test_status = channel.get('test_status', 'success')
+    test_status_order = 1 if test_status == 'failed' else 0
+
+    return (min_sort_order, channel_index, resolution_width, name_order, test_status_order)
+
+
+def resolve_channel_group(ip, channel):
+    """Return the group name a channel is exported under (channel data first, then groups)."""
+    group = channel.get('group', '')
+    if group:
+        return group
+    # Same rule as the sort key: the group with the smallest sort_order wins
+    best_name = ''
+    best_order = 9999
+    for group_id, group_data in groups.items():
+        if ip in group_data.get('channels', []):
+            sort_order = group_data.get('sort_order', 9999)
+            if sort_order < best_order:
+                best_order = sort_order
+                best_name = group_data.get('name', '')
+    return best_name
+
+
+def collect_export_channels(use_external_url=False):
+    """Collect the ONLINE channels every playlist format exports, already sorted.
+
+    Shared by the M3U and TXT exports so both formats always carry the same
+    channel set, filtering (connectivity == 'online') and ordering.
+
+    Args:
+        use_external_url: If True, replace internal URLs with external URLs
+
+    Returns:
+        list of dicts: {'ip', 'channel', 'name', 'url', 'group'}
+    """
+    config = load_config()
+    external_base_url = config.get('external_base_url', '')
+
+    # Filter: Only export channels with connectivity='online'
+    filtered_list = []
+    for ip, channel in tv_channels.items():
+        connectivity = channel.get('connectivity', 'untested')
+        if connectivity == 'online':
+            filtered_list.append((ip, channel))
+
+    sorted_list = sorted(filtered_list, key=_playlist_sort_key)
+
+    entries = []
+    for ip, channel in sorted_list:
+        name = channel.get('name', 'Unknown')
+        url = channel.get('url', '')
+
+        # Replace with external base URL if requested
+        if use_external_url and external_base_url and url:
+            # Replace {ip} (and {port} when the key is "ip:port") in external_base_url
+            if '{ip}' in external_base_url:
+                key_ip, key_port = split_channel_key(ip)
+                url = external_base_url.replace('{ip}', key_ip)
+                if '{port}' in url:
+                    port_str = str(key_port) if key_port is not None else (extract_port_from_url(channel.get('url', '')) or '')
+                    url = url.replace('{port}', port_str)
+
+        entries.append({
+            'ip': ip,
+            'channel': channel,
+            'name': name,
+            'url': url,
+            'group': resolve_channel_group(ip, channel),
+        })
+
+    return entries
+
+
+def txt_playlist_line(name, url):
+    """Build one TXT playlist line: "channel name,url".
+
+    Live-IPTV shells split on the FIRST comma, so commas / newlines inside the
+    channel name are sanitized instead of breaking the line.
+    """
+    import re
+    safe_name = re.sub(r'\s+', ' ', (name or '').replace(',', ' ')).strip()
+    if not safe_name:
+        safe_name = 'Unknown'
+    return f'{safe_name},{url}'
+
+
+def generate_txt_content(use_external_url=False, grouped=False):
+    """Generate TXT playlist content for ONLINE channels (same set/order as the M3U export).
+
+    Args:
+        use_external_url: If True, replace internal URLs with external URLs
+        grouped: If True, emit "group name,#genre#" header lines before each group's
+                 entries (Diyp / TVBox style); otherwise a flat "name,url" list.
+    """
+    entries = collect_export_channels(use_external_url=use_external_url)
+
+    lines = []
+    current_group = None
+    for entry in entries:
+        if not entry['url']:
+            continue
+        if grouped:
+            group_name = entry['group'] or UNGROUPED_TXT_HEADER
+            if group_name != current_group:
+                if lines:
+                    lines.append('')
+                lines.append(f'{group_name},#genre#')
+                current_group = group_name
+        lines.append(txt_playlist_line(entry['name'], entry['url']))
+
+    if not lines:
+        return ''
+    return '\n'.join(lines) + '\n'
+
+
+def normalize_export_format(value):
+    """Map a ?format= query value to a supported playlist format ('m3u' or 'txt')."""
+    fmt = (value or '').strip().lower()
+    if fmt in ('txt', 'text', 'plain'):
+        return 'txt'
+    return 'm3u'
+
+
+def wants_truthy(value):
+    """Truthy parser for query flags (?grouped=1|true|yes)."""
+    return (value or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def build_playlist_response(fmt='m3u', use_external_url=False, grouped=False, as_attachment=False):
+    """Build the playlist HTTP response for the requested format (shared by all export routes)."""
+    if fmt == 'txt':
+        body = generate_txt_content(use_external_url=use_external_url, grouped=grouped)
+        extension = 'txt'
+    else:
+        body = generate_m3u_content(use_external_url=use_external_url)
+        extension = 'm3u'
 
     response = app.response_class(
-        response=m3u_content,
+        response=body,
         status=200,
-        mimetype='text/plain'
+        content_type='text/plain; charset=utf-8'
     )
-    response.headers['Content-Disposition'] = f'attachment; filename=channels_{datetime.now().strftime("%Y%m%d")}.m3u'
+    if as_attachment:
+        response.headers['Content-Disposition'] = (
+            f'attachment; filename=channels_{datetime.now().strftime("%Y%m%d")}.{extension}'
+        )
     return response
+
+
+@app.route('/api/channels/export')
+def export_channels():
+    """Export ONLINE channels as a playlist file (download).
+
+    Query params:
+        format=txt|m3u   output format (default m3u, keeps the old behaviour)
+        grouped=1        TXT only: emit "group,#genre#" headers before each group
+    """
+    fmt = normalize_export_format(request.args.get('format'))
+    grouped = wants_truthy(request.args.get('grouped'))
+    return build_playlist_response(fmt=fmt, grouped=grouped, as_attachment=True)
 
 
 @app.route('/m3u')
@@ -2577,6 +2698,23 @@ def get_net():
         mimetype='text/plain; charset=utf-8'
     )
     return response
+
+
+@app.route('/txt')
+def get_txt():
+    """Get TXT playlist content (direct view, not download).
+
+    Query params: grouped=1 for "group,#genre#" headers, format is always txt.
+    """
+    grouped = wants_truthy(request.args.get('grouped'))
+    return build_playlist_response(fmt='txt', grouped=grouped)
+
+
+@app.route('/net/txt')
+def get_net_txt():
+    """Get TXT playlist content with external URLs (direct view, not download)."""
+    grouped = wants_truthy(request.args.get('grouped'))
+    return build_playlist_response(fmt='txt', use_external_url=True, grouped=grouped)
 
 
 @app.route('/epg')

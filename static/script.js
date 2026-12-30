@@ -2257,15 +2257,28 @@ async function startImportM3u() {
     }
 }
 
-// Export M3U
+// Export channels (M3U / TXT / TXT grouped) — the format select decides URL + file suffix
+function buildExportRequest(formatValue) {
+    // 'm3u' | 'txt' | 'txt-grouped'
+    const value = formatValue || 'm3u';
+    const date = new Date().toISOString().split('T')[0];
+    if (value === 'txt' || value === 'txt-grouped') {
+        const query = value === 'txt-grouped' ? '?format=txt&grouped=1' : '?format=txt';
+        return { url: `/api/channels/export${query}`, filename: `channels_${date}.txt` };
+    }
+    return { url: '/api/channels/export?format=m3u', filename: `channels_${date}.m3u` };
+}
+
 document.getElementById('export-channels-btn').addEventListener('click', async () => {
+    const select = document.getElementById('export-format-select');
+    const request = buildExportRequest(select ? select.value : 'm3u');
     try {
-        const response = await fetch('/api/channels/export');
+        const response = await fetch(request.url);
         const blob = await response.blob();
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `channels_${new Date().toISOString().split('T')[0]}.m3u`;
+        a.download = request.filename;
         a.click();
         window.URL.revokeObjectURL(url);
     } catch (error) {
@@ -3807,6 +3820,14 @@ document.addEventListener('DOMContentLoaded', () => {
         const m3uUrl = `${window.location.origin}/m3u`;
         m3uUrlLink.href = m3uUrl;
         m3uUrlLink.textContent = m3uUrl;
+    }
+
+    // Set TXT playlist URL in header (flat "name,url" list for live-TV shells)
+    const txtUrlLink = document.getElementById('txt-url-link');
+    if (txtUrlLink) {
+        const txtUrl = `${window.location.origin}/txt`;
+        txtUrlLink.href = txtUrl;
+        txtUrlLink.textContent = txtUrl;
     }
 
     // Set NET URL in header (only show if external_base_url is configured)
