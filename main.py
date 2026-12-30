@@ -70,6 +70,86 @@ def save_config(config):
         json.dump(config, f, indent=2, ensure_ascii=False)
 
 
+# Capture output markers meaning ffmpeg could not open the input at all (dead port,
+# refused, invalid data, silence). A second probe would fail the same way, so skip it:
+# dead ports cost one ffmpeg run instead of three.
+INPUT_ERROR_MARKERS = (
+    "Error opening input",
+    "Invalid data found when processing input",
+    "Connection refused",
+    "No route to host",
+    "Network is unreachable",
+    "Failed to resolve hostname",
+    "Server returned 4",
+    "Server returned 5",
+    "Connection timed out",
+    "Operation timed out",
+)
+
+
+def first_packet_timeout_for(url, timeout):
+    """Timeout for the first packet / socket I/O.
+
+    Raw multicast (udp:// / rtp://) with no source is silent, so a few seconds of
+    complete silence means there is no source: fail fast instead of waiting the full
+    timeout. HTTP(S) relays keep the full configured timeout because the upstream may
+    need time to start.
+    """
+    if url.lower().startswith(("udp://", "rtp://", "udp:", "rtp:")):
+        return min(timeout, 6)
+    return timeout
+
+
+def is_input_error_output(text):
+    text = text or ""
+    return any(marker in text for marker in INPUT_ERROR_MARKERS)
+
+
+def recapture_native_4k(cmd, screenshot_path, timeout):
+    """Best-effort native-resolution re-capture for a 4K stream that was already captured.
+
+    Re-runs the same ffmpeg command without the '-s 1920x1080' scaling into a temp file
+    and atomically replaces the 1080p screenshot on success. On failure/timeout the 1080p
+    screenshot is kept and the temp file is cleaned up. Returns True if replaced.
+    """
+    native_cmd = []
+    skip_scale = False
+    for part in cmd:
+        if skip_scale:
+            skip_scale = False
+            continue
+        if part == "-s":
+            skip_scale = True
+            continue
+        native_cmd.append(part)
+    native_tmp = screenshot_path + ".native.jpg"
+    native_cmd[-1] = native_tmp
+    try:
+        native_process = subprocess.Popen(
+            native_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        try:
+            native_process.communicate(timeout=timeout)
+            if native_process.returncode == 0 and os.path.exists(native_tmp):
+                os.replace(native_tmp, screenshot_path)
+                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K screenshot saved")
+                return True
+        except subprocess.TimeoutExpired:
+            native_process.kill()
+            try:
+                native_process.wait(timeout=2)
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture error, keeping 1080p screenshot: {e}")
+    finally:
+        if os.path.exists(native_tmp):
+            try:
+                os.remove(native_tmp)
+            except Exception:
+                pass
+    return False
+
+
 def test_channel_connectivity_simple(ip):
     """Simple connectivity test for a single channel (used by scheduled tasks)"""
     global tv_channels
@@ -93,16 +173,17 @@ def test_channel_connectivity_simple(ip):
             timeout = int(timeout)
 
         # Test stream connectivity using ffprobe (lightweight)
+        first_packet_timeout = first_packet_timeout_for(url, timeout)
         cmd = [
             'ffprobe',
             '-v', 'error',
             '-show_entries', 'format=duration:stream=codec_name',
             '-of', 'json',
-            '-timeout', str(timeout * 1000000),
+            '-timeout', str(first_packet_timeout * 1000000),
             url
         ]
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout+5)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=first_packet_timeout+5)
 
         if result.returncode == 0:
             tv_channels[ip]['connectivity'] = 'online'
@@ -879,9 +960,7 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
         # so a few seconds of complete silence means there is no source: fail fast
         # instead of waiting the full timeout for the first packet. HTTP(S) relays keep
         # the full configured timeout because the upstream may need time to start.
-        first_packet_timeout = timeout
-        if url.lower().startswith(("udp://", "rtp://", "udp:", "rtp:")):
-            first_packet_timeout = min(timeout, 6)
+        first_packet_timeout = first_packet_timeout_for(url, timeout)
 
         cmd = ["ffmpeg", "-y"]
 
@@ -984,39 +1063,9 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
                     # pre-probe selected this mode up front; now it only runs once the
                     # stream is known to be alive, so dead ports pay nothing for it.
                     if parsed_width >= 3840:
-                        try:
-                            native_cmd = []
-                            skip_scale = False
-                            for part in cmd:
-                                if skip_scale:
-                                    skip_scale = False
-                                    continue
-                                if part == "-s":
-                                    skip_scale = True
-                                    continue
-                                native_cmd.append(part)
-                            native_tmp = screenshot_path + ".native.jpg"
-                            native_cmd[-1] = native_tmp
-                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   4K stream detected, re-capturing at native resolution...")
-                            native_process = subprocess.Popen(native_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-                            try:
-                                native_process.communicate(timeout=timeout)
-                                if native_process.returncode == 0 and os.path.exists(native_tmp):
-                                    os.replace(native_tmp, screenshot_path)
-                                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K screenshot saved")
-                                else:
-                                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture failed, keeping 1080p screenshot")
-                            except subprocess.TimeoutExpired:
-                                native_process.kill()
-                                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture timed out, keeping 1080p screenshot")
-                            finally:
-                                if os.path.exists(native_tmp):
-                                    try:
-                                        os.remove(native_tmp)
-                                    except Exception:
-                                        pass
-                        except Exception as native_error:
-                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture error, keeping 1080p screenshot: {native_error}")
+                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   4K stream detected, re-capturing at native resolution...")
+                        if not recapture_native_4k(cmd, screenshot_path, timeout):
+                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]   Native 4K re-capture failed, keeping 1080p screenshot")
                 else:
                     result["status"] = "failed"
                     result["error"] = "No resolution detected"
@@ -1027,19 +1076,7 @@ def test_iptv_stream(base_url, ip, test_id, config, is_retry=False, port=None):
                 # (dead port / refused / invalid data / silence), a second probe would
                 # fail the same way, so skip it: dead ports cost one ffmpeg run, not three.
                 capture_output = (stderr or "") + (stdout or "")
-                input_error_markers = (
-                    "Error opening input",
-                    "Invalid data found when processing input",
-                    "Connection refused",
-                    "No route to host",
-                    "Network is unreachable",
-                    "Failed to resolve hostname",
-                    "Server returned 4",
-                    "Server returned 5",
-                    "Connection timed out",
-                    "Operation timed out",
-                )
-                if any(marker in capture_output for marker in input_error_markers):
+                if is_input_error_output(capture_output):
                     result["status"] = "failed"
                     result["error"] = "Stream not accessible"
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ FAILED: Channel {ip} is not accessible (input could not be opened, fallback probe skipped)")
@@ -2558,13 +2595,12 @@ def test_channel_connectivity():
         "start_time": datetime.now().isoformat()
     }
 
-    # Function to test a single channel connectivity with full stream test
+    # Function to test a single channel connectivity. Same optimized flow as the
+    # port-range stream test: one 1080p capture, first-packet fast fail for raw
+    # multicast, native 4K re-capture only after a 4K stream is known to be alive.
     def test_single_connectivity(ip, task_id):
         if ip not in tv_channels:
-            tv_channels[ip]['connectivity'] = 'offline'
-            tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-            tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-            return {"ip": ip, "connectivity": "offline", "timestamp": tv_channels[ip]['timestamp'], "message": "Channel not found"}
+            return {"ip": ip, "connectivity": "offline", "message": "Channel not found"}
 
         channel = tv_channels[ip]
         url = channel.get('url', '')
@@ -2575,6 +2611,15 @@ def test_channel_connectivity():
             tv_channels[ip]['timestamp'] = datetime.now().isoformat()
             return {"ip": ip, "connectivity": "offline", "timestamp": tv_channels[ip]['timestamp'], "message": "No URL"}
 
+        def mark_failed(message):
+            """A failed test only demotes a previously online channel to offline."""
+            previous_connectivity = channel.get('connectivity', 'untested')
+            new_connectivity = 'offline' if previous_connectivity == 'online' else previous_connectivity
+            tv_channels[ip]['connectivity'] = new_connectivity
+            tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
+            tv_channels[ip]['timestamp'] = datetime.now().isoformat()
+            return {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": message}
+
         try:
             timeout = config.get("timeout") or 30
             if isinstance(timeout, str):
@@ -2582,6 +2627,7 @@ def test_channel_connectivity():
                     timeout = int(timeout)
                 except:
                     timeout = 30
+            first_packet_timeout = first_packet_timeout_for(url, timeout)
 
             screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{make_screenshot_stem(ip)}.jpg")
 
@@ -2589,7 +2635,7 @@ def test_channel_connectivity():
             cmd = ["ffmpeg", "-y"]
 
             # Add timeout parameter for network streams (in microseconds)
-            cmd.extend(["-timeout", str(timeout * 1000000)])
+            cmd.extend(["-timeout", str(first_packet_timeout * 1000000)])
 
             # Add network timeout and analysis parameters BEFORE input
             cmd.extend([
@@ -2602,7 +2648,7 @@ def test_channel_connectivity():
 
             # Add RTP-specific timeout if it's an RTP URL
             if "rtp" in url.lower():
-                cmd.extend(["-rw_timeout", str(timeout * 1000000)])
+                cmd.extend(["-rw_timeout", str(first_packet_timeout * 1000000)])
 
             # Add custom parameters if specified
             custom_params = config.get("custom_params", "")
@@ -2614,65 +2660,21 @@ def test_channel_connectivity():
                 except Exception as e:
                     print(f"[Connectivity Test] Error parsing custom params: {e}")
 
-            # Probe stream to detect resolution for 4K optimization
-            probe_cmd = [
-                "ffmpeg",
-                "-hide_banner",
-                "-analyzeduration", "5000000",
-                "-probesize", "10000000",
-                "-t", "3",
-                "-i", url,
-                "-f", "null",
-                "-"
-            ]
-
-            detected_resolution = None
-            is_4k = False
-            try:
-                probe_process = subprocess.Popen(
-                    probe_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    universal_newlines=True
-                )
-                probe_stdout, probe_stderr = probe_process.communicate(timeout=8)
-
-                if probe_stderr:
-                    import re
-                    resolution_pattern = r'Stream.*Video.*\s(\d{3,4}x\d{3,4})'
-                    match = re.search(resolution_pattern, probe_stderr)
-                    if match:
-                        detected_resolution = match.group(1)
-                        width, height = map(int, detected_resolution.split('x'))
-                        is_4k = width >= 3840
-                        print(f"[Connectivity Test] Detected resolution: {detected_resolution} (4K: {is_4k})")
-            except Exception as e:
-                print(f"[Connectivity Test] Probe failed, using default settings: {e}")
-
             # Add input URL
             cmd.extend(["-i", url])
 
-            # For 4K streams, capture first frame without scaling (keep original resolution)
-            if is_4k:
-                cmd.extend([
-                    "-frames:v", "1",
-                    "-q:v", "1",
-                    "-vf", "yadif",
-                    "-fps_mode", "passthrough",  # [MODIFIED] Raw video sync for 4K
-                    "-f", "image2",
-                    screenshot_path
-                ])
-                print(f"[Connectivity Test] Using 4K capture mode (skip_frame nokey)")
-            else:
-                cmd.extend([
-                    "-frames:v", "1",
-                    "-q:v", "1",
-                    "-vf", "yadif",
-                    "-s", "1920x1080",
-                    "-f", "image2",
-                    screenshot_path
-                ])
-                print(f"[Connectivity Test] Using standard capture mode (1080p)")
+            # Capture the first frame at 1080p; the real resolution comes from the
+            # capture's own stderr, so no pre-probe is needed. 4K streams get a
+            # native re-capture after success.
+            cmd.extend([
+                "-frames:v", "1",
+                "-q:v", "1",
+                "-vf", "yadif",
+                "-s", "1920x1080",
+                "-f", "image2",
+                screenshot_path
+            ])
+            print(f"[Connectivity Test] Using standard capture mode (1080p; native 4K re-capture on success)")
 
             # Execute FFmpeg with timeout
             process = subprocess.Popen(
@@ -2685,8 +2687,9 @@ def test_channel_connectivity():
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
 
-                # Parse resolution from stderr first
+                # Parse resolution from stderr (required for success)
                 resolution = None
+                parsed_width = 0
                 if stderr:
                     import re
                     resolution_pattern = r'Stream.*Video.*\s(\d{3,4}x\d{3,4})'
@@ -2696,38 +2699,23 @@ def test_channel_connectivity():
                         try:
                             width, height = map(int, resolution.split('x'))
                             if width > 0 and height > 0:
+                                parsed_width = width
                                 print(f"[Connectivity Test] Detected resolution from FFmpeg: {resolution}")
                             else:
                                 resolution = None
                         except:
                             resolution = None
 
-                # For 4K streams, if we detected resolution in stderr, consider it successful even without screenshot
-                if is_4k and resolution and not os.path.exists(screenshot_path):
-                    print(f"[Connectivity Test] 4K stream: FFmpeg detected stream info, marking as online even without screenshot")
-                    tv_channels[ip]['connectivity'] = 'online'
-                    tv_channels[ip]['resolution'] = resolution
-                    tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                    tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                    return {
-                        "ip": ip,
-                        "connectivity": "online",
-                        "screenshot": None,
-                        "resolution": resolution,
-                        "timestamp": tv_channels[ip]['timestamp'],
-                        "message": "4K stream detected (no screenshot)"
-                    }
-
                 if process.returncode == 0 and os.path.exists(screenshot_path):
-                    # Successfully captured screenshot
                     tv_channels[ip]['screenshot'] = f"/screenshots/{os.path.basename(screenshot_path)}"
-
-                    # Only mark as online if valid resolution was detected
                     if resolution:
                         tv_channels[ip]['resolution'] = resolution
                         tv_channels[ip]['connectivity'] = 'online'
                         tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
                         tv_channels[ip]['timestamp'] = datetime.now().isoformat()
+                        if parsed_width >= 3840:
+                            print(f"[Connectivity Test] 4K stream detected, re-capturing at native resolution...")
+                            recapture_native_4k(cmd, screenshot_path, timeout)
                         return {
                             "ip": ip,
                             "connectivity": "online",
@@ -2736,18 +2724,17 @@ def test_channel_connectivity():
                             "timestamp": tv_channels[ip]['timestamp']
                         }
                     else:
-                        # No resolution detected - mark as failed
-                        previous_connectivity = channel.get('connectivity', 'untested')
-                        if previous_connectivity == 'online':
-                            new_connectivity = 'offline'
-                        else:
-                            new_connectivity = previous_connectivity
-                        tv_channels[ip]['connectivity'] = new_connectivity
-                        tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                        tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                        return {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": "No resolution detected"}
+                        return mark_failed("No resolution detected")
                 else:
-                    # Try lightweight probe as fallback
+                    capture_output = (stderr or "") + (stdout or "")
+                    if is_input_error_output(capture_output):
+                        # Input could not be opened at all: ffprobe would fail the same
+                        # way, so skip it (dead ports cost one ffmpeg run).
+                        print(f"[Connectivity Test] {ip} not accessible (input could not be opened, fallback probe skipped)")
+                        return mark_failed("Stream not accessible")
+
+                    # Capture failed for another reason: lightweight ffprobe fallback to
+                    # detect "accessible but screenshot failed" streams.
                     probe_cmd = [
                         "ffprobe",
                         "-v", "error",
@@ -2756,7 +2743,7 @@ def test_channel_connectivity():
                     ]
 
                     if "rtp" in url.lower() or "udp" in url.lower() or "http" in url.lower():
-                        probe_cmd.extend(["-timeout", str(timeout * 1000000)])
+                        probe_cmd.extend(["-timeout", str(first_packet_timeout * 1000000)])
 
                     probe_cmd.append(url)
 
@@ -2787,16 +2774,7 @@ def test_channel_connectivity():
 
                             return {"ip": ip, "connectivity": "online", "timestamp": tv_channels[ip]['timestamp'], "note": "Screenshot failed but stream accessible"}
                         else:
-                            # Test failed - set offline if previously online, otherwise keep current status
-                            previous_connectivity = channel.get('connectivity', 'untested')
-                            if previous_connectivity == 'online':
-                                new_connectivity = 'offline'
-                            else:
-                                new_connectivity = previous_connectivity
-                            tv_channels[ip]['connectivity'] = new_connectivity
-                            tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                            tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                            return {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp']}
+                            return mark_failed("Stream not accessible")
 
                     except (subprocess.TimeoutExpired, Exception):
                         if hasattr(locals().get('probe_process'), 'kill'):
@@ -2804,16 +2782,7 @@ def test_channel_connectivity():
                                 probe_process.kill()
                             except:
                                 pass
-                        # Test failed - set offline if previously online
-                        previous_connectivity = channel.get('connectivity', 'untested')
-                        if previous_connectivity == 'online':
-                            new_connectivity = 'offline'
-                        else:
-                            new_connectivity = previous_connectivity
-                        tv_channels[ip]['connectivity'] = new_connectivity
-                        tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                        tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                        return {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp']}
+                        return mark_failed("Stream not accessible")
 
             except subprocess.TimeoutExpired:
                 process.kill()
@@ -2821,46 +2790,40 @@ def test_channel_connectivity():
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     process.terminate()
-                # Test failed - set offline if previously online
-                previous_connectivity = channel.get('connectivity', 'untested')
-                if previous_connectivity == 'online':
-                    new_connectivity = 'offline'
-                else:
-                    new_connectivity = previous_connectivity
-                tv_channels[ip]['connectivity'] = new_connectivity
-                tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                return {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": "Timeout"}
+                return mark_failed("Timeout")
 
         except Exception as e:
             print(f"[Connectivity Test] Error testing {ip}: {str(e)}")
-            # Test failed - set offline if previously online
-            previous_connectivity = channel.get('connectivity', 'untested')
-            if previous_connectivity == 'online':
-                new_connectivity = 'offline'
-            else:
-                new_connectivity = previous_connectivity
-            tv_channels[ip]['connectivity'] = new_connectivity
-            tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-            tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-            return {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": str(e)}
+            return mark_failed(str(e))
 
-    # Background task to test all channels
+    # Background task to test all channels (queue_size concurrent workers, the same
+    # concurrency knob as the port-range stream test)
     def run_connectivity_tests():
         """Run connectivity tests in background"""
         try:
-            for i, ip in enumerate(ips):
-                # Update testing status
+            queue_size = config.get('queue_size', 5)
+            if not isinstance(queue_size, int) or queue_size < 1:
+                queue_size = 5
+            workers = max(1, min(queue_size, len(ips)))
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Connectivity test task {task_id} started: {len(ips)} channel(s), {workers} worker(s)")
+
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            progress_lock = threading.Lock()
+
+            def run_one(ip):
                 connectivity_tasks[task_id]["results"][ip] = {"status": "testing"}
-
-                # Test the channel
                 result = test_single_connectivity(ip, task_id)
-
-                # Update task status
                 connectivity_tasks[task_id]["results"][ip] = result
-                connectivity_tasks[task_id]["completed"] = i + 1
+                with progress_lock:
+                    connectivity_tasks[task_id]["completed"] += 1
+                    done = connectivity_tasks[task_id]["completed"]
+                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Connectivity test progress: {done}/{len(ips)}")
+                return result
 
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Connectivity test progress: {i + 1}/{len(ips)}")
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(run_one, ip) for ip in ips]
+                for future in as_completed(futures):
+                    future.result()
 
             # Save updated channels
             save_channels()
@@ -2940,6 +2903,16 @@ def test_channel_connectivity_sync():
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] URL: {url}")
     sys.stdout.flush()
 
+    def mark_failed(message):
+        """A failed test only demotes a previously online channel to offline."""
+        previous_connectivity = channel.get('connectivity', 'untested')
+        new_connectivity = 'offline' if previous_connectivity == 'online' else previous_connectivity
+        tv_channels[ip]['connectivity'] = new_connectivity
+        tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
+        tv_channels[ip]['timestamp'] = datetime.now().isoformat()
+        save_channels()
+        return jsonify({"status": "success", "result": {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": message}})
+
     if not url:
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] No URL for {ip}")
         sys.stdout.flush()
@@ -2956,6 +2929,7 @@ def test_channel_connectivity_sync():
                 timeout = int(timeout)
             except:
                 timeout = 30
+        first_packet_timeout = first_packet_timeout_for(url, timeout)
 
         screenshot_path = os.path.join(SCREENSHOTS_DIR, f"connectivity_{make_screenshot_stem(ip)}.jpg")
 
@@ -2963,7 +2937,7 @@ def test_channel_connectivity_sync():
         cmd = ["ffmpeg", "-y"]
 
         # Add timeout parameter for network streams (in microseconds)
-        cmd.extend(["-timeout", str(timeout * 1000000)])
+        cmd.extend(["-timeout", str(first_packet_timeout * 1000000)])
 
         cmd.extend([
             "-analyzeduration", "10000000",  # [MODIFIED] 10 seconds
@@ -2974,7 +2948,7 @@ def test_channel_connectivity_sync():
         cmd.extend(["-skip_frame", "nokey"])
 
         if "rtp" in url.lower():
-            cmd.extend(["-rw_timeout", str(timeout * 1000000)])
+            cmd.extend(["-rw_timeout", str(first_packet_timeout * 1000000)])
 
         custom_params = config.get("custom_params", "")
         if custom_params and custom_params.strip():
@@ -2985,45 +2959,13 @@ def test_channel_connectivity_sync():
             except Exception as e:
                 print(f"[Connectivity Test Sync] Error parsing custom params: {e}")
 
-        # Probe for 4K detection
-        probe_cmd = [
-            "ffmpeg", "-hide_banner",
-            "-analyzeduration", "5000000",
-            "-probesize", "10000000",
-            "-t", "3", "-i", url,
-            "-f", "null", "-"
-        ]
-
-        detected_resolution = None
-        is_4k = False
-        try:
-            probe_process = subprocess.Popen(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-            probe_stdout, probe_stderr = probe_process.communicate(timeout=8)
-
-            if probe_stderr:
-                import re
-                resolution_pattern = r'Stream.*Video.*\s(\d{3,4}x\d{3,4})'
-                match = re.search(resolution_pattern, probe_stderr)
-                if match:
-                    detected_resolution = match.group(1)
-                    width, height = map(int, detected_resolution.split('x'))
-                    is_4k = width >= 3840
-        except Exception as e:
-            print(f"[Connectivity Test Sync] Probe failed: {e}")
-
         cmd.extend(["-i", url])
 
-        if is_4k:
-            # For 4K streams, capture first frame without scaling (keep original resolution)
-            # [MODIFIED] Use -fps_mode passthrough and skip_frame
-            cmd.extend(["-frames:v", "1", "-q:v", "1", "-vf", "yadif", "-fps_mode", "passthrough", "-f", "image2", screenshot_path])
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Using 4K capture mode (skip_frame nokey)")
-            sys.stdout.flush()
-        else:
-            # For standard streams, scale to 1080p
-            cmd.extend(["-frames:v", "1", "-q:v", "1", "-vf", "yadif", "-s", "1920x1080", "-f", "image2", screenshot_path])
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Using standard capture mode (1080p)")
-            sys.stdout.flush()
+        # One 1080p capture; the real resolution comes from its stderr (no pre-probe).
+        # 4K streams get a native re-capture after success.
+        cmd.extend(["-frames:v", "1", "-q:v", "1", "-vf", "yadif", "-s", "1920x1080", "-f", "image2", screenshot_path])
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Using standard capture mode (1080p; native 4K re-capture on success)")
+        sys.stdout.flush()
 
         # Print the actual command for debugging
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] FFmpeg command: {' '.join(cmd)}")
@@ -3041,8 +2983,9 @@ def test_channel_connectivity_sync():
             print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Screenshot exists: {os.path.exists(screenshot_path)}")
             sys.stdout.flush()
 
-            # Parse resolution from stderr first
+            # Parse resolution from stderr (required for success)
             resolution = None
+            parsed_width = 0
             if stderr:
                 import re
                 resolution_pattern = r'Stream.*Video.*\s(\d{3,4}x\d{3,4})'
@@ -3052,34 +2995,13 @@ def test_channel_connectivity_sync():
                     try:
                         width, height = map(int, resolution.split('x'))
                         if width > 0 and height > 0:
+                            parsed_width = width
                             print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Detected resolution from FFmpeg: {resolution}")
                             sys.stdout.flush()
                         else:
                             resolution = None
                     except:
                         resolution = None
-
-            # For 4K streams, if we detected resolution in stderr, consider it successful even without screenshot
-            if is_4k and resolution and not os.path.exists(screenshot_path):
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] 4K stream: FFmpeg detected stream info, marking as online even without screenshot")
-                sys.stdout.flush()
-                tv_channels[ip]['connectivity'] = 'online'
-                tv_channels[ip]['resolution'] = resolution
-                tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                save_channels()
-                return jsonify({
-                    "status": "success",
-                    "result": {
-                        "ip": ip,
-                        "connectivity": "online",
-                        "screenshot": None,
-                        "resolution": resolution,
-                        "name": tv_channels[ip].get('name', ''),
-                        "timestamp": tv_channels[ip]['timestamp'],
-                        "message": "4K stream detected (no screenshot)"
-                    }
-                })
 
             if process.returncode == 0 and os.path.exists(screenshot_path):
                 tv_channels[ip]['screenshot'] = f"/screenshots/{os.path.basename(screenshot_path)}"
@@ -3092,6 +3014,10 @@ def test_channel_connectivity_sync():
                     tv_channels[ip]['resolution'] = resolution
                     tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
                     tv_channels[ip]['timestamp'] = datetime.now().isoformat()
+                    if parsed_width >= 3840:
+                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] 4K stream detected, re-capturing at native resolution...")
+                        sys.stdout.flush()
+                        recapture_native_4k(cmd, screenshot_path, timeout)
                     save_channels()
                     return jsonify({
                         "status": "success",
@@ -3110,13 +3036,7 @@ def test_channel_connectivity_sync():
                     if stderr:
                         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] FFmpeg stderr (first 500 chars): {stderr[:500]}")
                         sys.stdout.flush()
-                    previous_connectivity = channel.get('connectivity', 'untested')
-                    new_connectivity = 'offline' if previous_connectivity == 'online' else previous_connectivity
-                    tv_channels[ip]['connectivity'] = new_connectivity
-                    tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                    tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                    save_channels()
-                    return jsonify({"status": "success", "result": {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": "No resolution detected"}})
+                    return mark_failed("No resolution detected")
             else:
                 # FFmpeg failed or screenshot not created
                 print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] FFmpeg failed or screenshot not created")
@@ -3124,25 +3044,21 @@ def test_channel_connectivity_sync():
                 if stderr:
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] FFmpeg stderr:\n{stderr}")
                     sys.stdout.flush()
-                previous_connectivity = channel.get('connectivity', 'untested')
-                new_connectivity = 'offline' if previous_connectivity == 'online' else previous_connectivity
-                tv_channels[ip]['connectivity'] = new_connectivity
-                tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-                tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-                save_channels()
-                return jsonify({"status": "success", "result": {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": "FFmpeg failed"}})
+                if is_input_error_output((stderr or "") + (stdout or "")):
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] {ip} not accessible (input could not be opened)")
+                    sys.stdout.flush()
+                    return mark_failed("Stream not accessible")
+                return mark_failed("FFmpeg failed")
 
         except subprocess.TimeoutExpired:
             print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Test timed out after {timeout} seconds")
             sys.stdout.flush()
             process.kill()
-            previous_connectivity = channel.get('connectivity', 'untested')
-            new_connectivity = 'offline' if previous_connectivity == 'online' else previous_connectivity
-            tv_channels[ip]['connectivity'] = new_connectivity
-            tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-            tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-            save_channels()
-            return jsonify({"status": "success", "result": {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": "Timeout"}})
+            try:
+                process.wait(timeout=2)
+            except Exception:
+                pass
+            return mark_failed("Timeout")
 
     except Exception as e:
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [Connectivity Sync] Error testing {ip}: {str(e)}")
@@ -3150,13 +3066,7 @@ def test_channel_connectivity_sync():
         import traceback
         traceback.print_exc()
         sys.stdout.flush()
-        previous_connectivity = channel.get('connectivity', 'untested')
-        new_connectivity = 'offline' if previous_connectivity == 'online' else previous_connectivity
-        tv_channels[ip]['connectivity'] = new_connectivity
-        tv_channels[ip]['connectivity_time'] = datetime.now().isoformat()
-        tv_channels[ip]['timestamp'] = datetime.now().isoformat()
-        save_channels()
-        return jsonify({"status": "success", "result": {"ip": ip, "connectivity": new_connectivity, "timestamp": tv_channels[ip]['timestamp'], "message": str(e)}})
+        return mark_failed(str(e))
 
 
 @app.route('/api/channels/clear-names', methods=['POST'])
