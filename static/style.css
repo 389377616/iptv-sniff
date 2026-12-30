@@ -1550,6 +1550,45 @@ textarea {
     align-items: center;
 }
 
+/* batch delete: header select-all + per-row checkboxes */
+.actions-header {
+    white-space: nowrap;
+}
+
+.select-all-channels-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    font-weight: 600;
+    user-select: none;
+}
+
+.select-all-channels-label input,
+.channel-delete-checkbox {
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+    accent-color: #e74c3c;
+    margin: 0;
+}
+
+.channel-delete-checkbox {
+    display: block;
+}
+
+tr.row-selected-for-delete {
+    background: #fff1f0 !important;
+}
+
+tr.row-selected-for-delete:hover {
+    background: #ffe4e1 !important;
+}
+
+#delete-selected-count {
+    font-weight: 700;
+}
+
 .no-groups {
     color: #999;
     text-align: center;

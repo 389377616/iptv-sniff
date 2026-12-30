@@ -1075,6 +1075,7 @@ let currentConnectivityFilter = 'all';  // Default to 'all' (show all channels)
 let currentIPFilter = '';
 let isLoadingChannels = false;  // Flag to prevent duplicate API calls
 let isLoadingGroups = false;  // Flag to prevent duplicate groups API calls
+let selectedChannelIps = new Set();  // channels ticked in the Actions column for batch delete
 // Helper function to clear groups cache when groups data changes
 function clearGroupsCache() {
     allGroupsCache = {};
@@ -1325,6 +1326,10 @@ function displayChannels(channels) {
 
     channelsTbody.innerHTML = '';
 
+    // A fresh list (filter change / reload) starts with nothing selected, so a hidden
+    // channel can never be deleted by accident.
+    selectedChannelIps.clear();
+
     // Channels are already sorted by the backend, so just display them in order
     // Backend sorting rules:
     // 1. Group sort_order (grouped channels first, sorted by group order)
@@ -1346,6 +1351,8 @@ function displayChannels(channels) {
         const row = createChannelRow(ip, channel);
         channelsTbody.appendChild(row);
     });
+
+    updateChannelSelectionUI();
 }
 
 function createChannelRow(ip, channel) {
@@ -1611,20 +1618,33 @@ function createChannelRow(ip, channel) {
     row.appendChild(playbackTd);
     row.appendChild(timeTd);
 
-    // 操作 column (delete button)
+    // 操作 column: checkbox for batch delete (tick one or more rows, then use the
+    // "Delete Selected" button at the top of the list; the header checkbox toggles all)
     const actionsTd = document.createElement('td');
     const actionsDiv = document.createElement('div');
     actionsDiv.className = 'channel-actions';
     actionsDiv.style.display = 'flex';
     actionsDiv.style.gap = '5px';
+    actionsDiv.style.justifyContent = 'center';
 
-    const deleteBtn = document.createElement('button');
-    deleteBtn.className = 'btn-icon btn-delete';
-    deleteBtn.innerHTML = '🗑️';
-    deleteBtn.title = '删除频道';
-    deleteBtn.onclick = () => deleteChannel(ip, channel.name || ip);
+    const selectCheckbox = document.createElement('input');
+    selectCheckbox.type = 'checkbox';
+    selectCheckbox.className = 'channel-delete-checkbox';
+    selectCheckbox.dataset.ip = ip;
+    selectCheckbox.title = i18n.get('selectForDelete');
+    selectCheckbox.setAttribute('aria-label', i18n.get('selectForDelete') + ' ' + (channel.name || ip));
+    selectCheckbox.checked = selectedChannelIps.has(ip);
+    selectCheckbox.addEventListener('change', () => {
+        if (selectCheckbox.checked) {
+            selectedChannelIps.add(ip);
+        } else {
+            selectedChannelIps.delete(ip);
+        }
+        row.classList.toggle('row-selected-for-delete', selectCheckbox.checked);
+        updateChannelSelectionUI();
+    });
 
-    actionsDiv.appendChild(deleteBtn);
+    actionsDiv.appendChild(selectCheckbox);
     actionsTd.appendChild(actionsDiv);
     row.appendChild(actionsTd);
 
@@ -2252,6 +2272,108 @@ document.getElementById('export-channels-btn').addEventListener('click', async (
         alert('Failed to export channels: ' + error.message);
     }
 });
+
+// ---- batch delete: selection helpers ----
+function getVisibleChannelCheckboxes() {
+    return Array.from(document.querySelectorAll('#channels-tbody .channel-delete-checkbox'));
+}
+
+// Sync checkboxes, header select-all state (checked / indeterminate), row highlight,
+// the delete button's disabled state and the selected count from selectedChannelIps.
+function updateChannelSelectionUI() {
+    const checkboxes = getVisibleChannelCheckboxes();
+    const visibleIps = new Set(checkboxes.map(cb => cb.dataset.ip));
+    // Only visible channels can stay selected (a filter change never deletes hidden rows).
+    Array.from(selectedChannelIps).forEach(ip => {
+        if (!visibleIps.has(ip)) {
+            selectedChannelIps.delete(ip);
+        }
+    });
+
+    let checkedCount = 0;
+    checkboxes.forEach(cb => {
+        const isChecked = selectedChannelIps.has(cb.dataset.ip);
+        cb.checked = isChecked;
+        const row = cb.closest('tr');
+        if (row) {
+            row.classList.toggle('row-selected-for-delete', isChecked);
+        }
+        if (isChecked) {
+            checkedCount++;
+        }
+    });
+
+    const selectAll = document.getElementById('select-all-channels-delete');
+    if (selectAll) {
+        selectAll.checked = checkboxes.length > 0 && checkedCount === checkboxes.length;
+        selectAll.indeterminate = checkedCount > 0 && checkedCount < checkboxes.length;
+        selectAll.disabled = checkboxes.length === 0;
+    }
+
+    const deleteBtn = document.getElementById('delete-selected-channels-btn');
+    if (deleteBtn) {
+        deleteBtn.disabled = checkedCount === 0;
+    }
+    const countSpan = document.getElementById('delete-selected-count');
+    if (countSpan) {
+        countSpan.textContent = checkedCount > 0 ? ` (${checkedCount})` : '';
+    }
+}
+
+// Header "select all" checkbox: tick / untick every row currently shown.
+function toggleSelectAllChannels(checked) {
+    getVisibleChannelCheckboxes().forEach(cb => {
+        if (checked) {
+            selectedChannelIps.add(cb.dataset.ip);
+        } else {
+            selectedChannelIps.delete(cb.dataset.ip);
+        }
+    });
+    updateChannelSelectionUI();
+}
+
+// Delete all ticked channels in one request.
+async function deleteSelectedChannels() {
+    const ips = Array.from(selectedChannelIps);
+    if (ips.length === 0) {
+        return;
+    }
+
+    const confirmMsg = i18n.get('confirmDeleteSelected').replace('{count}', String(ips.length));
+    if (!confirm(confirmMsg)) {
+        return;
+    }
+
+    const btn = document.getElementById('delete-selected-channels-btn');
+    if (btn) {
+        btn.disabled = true;
+    }
+
+    try {
+        const response = await fetch('/api/channels/delete-batch', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ ips: ips })
+        });
+
+        const result = await response.json();
+
+        if (result.status === 'success') {
+            selectedChannelIps.clear();
+            // Reload from the server so the table, counts and filters stay consistent.
+            loadChannels();
+        } else {
+            alert('删除失败: ' + result.message);
+            updateChannelSelectionUI();
+        }
+    } catch (error) {
+        console.error('Failed to delete selected channels:', error);
+        alert('删除失败: ' + error.message);
+        updateChannelSelectionUI();
+    }
+}
 
 // Delete channel function
 async function deleteChannel(ip, name) {
@@ -2897,6 +3019,8 @@ async function testAllChannelsConnectivity() {
 
 // Bind test all button
 document.getElementById('test-all-connectivity-btn').addEventListener('click', testAllChannelsConnectivity);
+document.getElementById('select-all-channels-delete').addEventListener('change', (e) => toggleSelectAllChannels(e.target.checked));
+document.getElementById('delete-selected-channels-btn').addEventListener('click', deleteSelectedChannels);
 
 // Load groups
 async function loadGroups() {

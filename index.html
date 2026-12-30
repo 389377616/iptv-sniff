@@ -123,6 +123,9 @@
                         <button id="clear-names-btn" class="btn btn-danger btn-small">
                             <span>🗑️</span> <span data-i18n="clearNames">清空频道名</span>
                         </button>
+                        <button id="delete-selected-channels-btn" class="btn btn-danger btn-small" disabled>
+                            <span>🗑️</span> <span data-i18n="deleteSelected">删除选中</span><span id="delete-selected-count"></span>
+                        </button>
                         <button id="import-m3u-btn" class="btn btn-primary btn-small">
                             <span>📥</span> <span data-i18n="importM3u">导入M3U</span>
                         </button>
@@ -222,7 +225,12 @@
                                 <th data-i18n="url">URL</th>
                                 <th data-i18n="playback">回放</th>
                                 <th data-i18n="updateTime">更新时间</th>
-                                <th data-i18n="actions">操作</th>
+                                <th class="actions-header">
+                                    <label class="select-all-channels-label" data-i18n-title="selectAllChannelsTitle" title="全选 / 取消全选">
+                                        <input type="checkbox" id="select-all-channels-delete">
+                                        <span data-i18n="selectAll">全选</span>
+                                    </label>
+                                </th>
                             </tr>
                         </thead>
                         <tbody id="channels-tbody">

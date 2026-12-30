@@ -1925,6 +1925,43 @@ def delete_channel():
         return jsonify({"status": "error", "message": "Channel not found"}), 404
 
 
+@app.route('/api/channels/delete-batch', methods=['POST'])
+def delete_channels_batch():
+    """Delete multiple channels at once (batch selection in the channels table)"""
+    data = request.json or {}
+    ips = data.get('ips')
+
+    if not isinstance(ips, list) or not ips:
+        return jsonify({"status": "error", "message": "ips required"}), 400
+
+    # De-duplicate while keeping order; only accept non-empty string keys
+    unique_ips = list(dict.fromkeys(ip for ip in ips if isinstance(ip, str) and ip))
+
+    deleted = []
+    not_found = []
+    groups_changed = False
+    for ip in unique_ips:
+        if ip in tv_channels:
+            del tv_channels[ip]
+            db.delete_channel(ip)
+            deleted.append(ip)
+            # Also remove from any groups
+            for group in groups.values():
+                if ip in group.get('channels', []):
+                    group['channels'].remove(ip)
+                    groups_changed = True
+        else:
+            not_found.append(ip)
+
+    if groups_changed:
+        save_groups()
+
+    if not deleted:
+        return jsonify({"status": "error", "message": "Channel not found", "deleted": [], "not_found": not_found}), 404
+
+    return jsonify({"status": "success", "deleted": deleted, "not_found": not_found})
+
+
 @app.route('/api/channels/duplicates', methods=['GET'])
 def get_duplicates():
     """Get duplicate channels based on IP or URL"""
