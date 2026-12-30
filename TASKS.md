@@ -11,6 +11,7 @@
 
 ## 已完成（2026-12-30）
 
+- ✅ TXT 直播源导出（`34e786f`）：`/api/channels/export?format=txt[&grouped=1]` 下载 .txt、直链 `/txt`、`/txt?grouped=1`、`/net/txt`；`分组名,#genre#` 分组写法；前端导出格式下拉（M3U / TXT / TXT 带分组）+ 头部 TXT 直链；与 M3U 共用频道集合/筛选/排序；测试 177/177。
 - ✅ 端口段流测试提速：死端口 3 次 ffmpeg (~16s) → 1 次 (~5-6s)；udp/rtp 首包 6s 快速失败；4K 原生重拍改到成功后 best-effort（`896aa92`）。
 - ✅ 测试失败结果不记录、不入频道库，历史清理（`5d0bed9`）。
 - ✅ 通断性测试三条路径复用流测试优化，批量连通性按 queue_size 并发（`cc01760`）。

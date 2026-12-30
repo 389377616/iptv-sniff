@@ -2,6 +2,14 @@
 
 按时间倒序记录影响行为/架构的决策。约束类决策长期有效，除非用户明确推翻。
 
+## 2026-12-30 TXT 直播源导出（34e786f）
+
+- 复用 `/api/channels/export` 加 `?format=txt`（默认仍是 m3u，旧链接不变）；新增直链 `/txt`（外网 `/net/txt`）供直播壳直接填 URL，对齐现有 `/m3u`、`/net`。
+- TXT 与 M3U 共用同一套频道集合/筛选（仅 connectivity=online）/排序（`collect_export_channels` + `_playlist_sort_key`，从 generate_m3u_content 提取共享）。
+- 分组写法用 `分组名,#genre#` 头行（`?grouped=1` 开启），组间空行分隔；未分组频道归入「未分组,#genre#」。
+- 频道名里的逗号/换行/多余空白会被替换为单个空格（直播壳按第一个逗号切分，名字里带逗号会破坏行结构）；URL 不做转义。
+- 下载文件名 `channels_YYYYMMDD.txt`，Content-Type `text/plain; charset=utf-8`。
+
 ## 2026-12-30 通断性误报防护：在线频道失败重试一次（0e42ac1）
 
 - 现象：批量连通性测试（queue_size=2 并发）下约 20 个频道被误标离线，单测又正常——并发时中继限流/断连导致单次截图偶发失败，旧逻辑一次失败即降级。

@@ -28,6 +28,7 @@ IPTV 流嗅探工具，用于批量测试 IPTV 流地址的可用性，支持自
 - 📑 **分组管理**：频道分组，分组与分组内频道均可拖拽排序
 - 🔄 **连通性测试**：批量/单频道连通性测试，按并发队列执行；对原本在线的频道失败后自动重试一次，避免并发下误报离线
 - 📥 **M3U 导入/导出**：支持标准 M3U 播放列表格式，可配置外部 URL 模板
+- 📤 **TXT 直播源导出**：`频道名,url` 一行一条，支持 `分组名,#genre#` 分组写法，可直接填入直播壳
 - 🌐 **多语言支持**：中英文界面切换
 - ⚙️ **自定义配置**：支持自定义 FFmpeg 参数（包括硬件加速）
 - 🐳 **Docker 支持**：提供完整的 Docker 镜像
@@ -109,6 +110,7 @@ python main.py
 - **编辑频道信息**：频道名称、Logo、TVG ID、回放地址、分组
 - **筛选和搜索**：按分组/分辨率/连通性筛选，按 IP 或频道名搜索
 - **导出 M3U**：导出完整的 M3U 播放列表（可用外部 URL 模板替换内网地址）
+- **导出 TXT**：导出格式下拉选 TXT（`频道名,url` 逐行）或 TXT（带分组，`分组名,#genre#` 头行），下载 .txt 文件；与 M3U 导出使用相同的频道集合、筛选与排序
 
 ### 3. 分组管理
 
@@ -178,9 +180,18 @@ POST /api/channels/test-connectivity
 # 单频道连通性测试（同步返回）
 POST /api/channels/test-connectivity-sync
 
-# 导入/导出 M3U
+# 导入/导出 M3U（?format=txt 输出 TXT，&grouped=1 带分组头）
 POST /api/channels/import-m3u
-GET /api/channels/export-m3u
+GET /api/channels/export
+```
+
+### 直播源直链（直接填入播放器/直播壳）
+```http
+GET /m3u            # M3U 播放列表
+GET /net            # M3U（外部 URL 模板替换内网地址）
+GET /txt            # TXT 直播源（频道名,url 逐行）
+GET /txt?grouped=1  # TXT（带 分组名,#genre# 分组头）
+GET /net/txt        # TXT（外部 URL 模板替换内网地址）
 ```
 
 ### 分组管理
