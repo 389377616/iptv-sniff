@@ -1,12 +1,12 @@
 # PROJECT_STATE.md — 项目当前状态
 
-> 每次代码改动推送时更新本文件。最后更新：2026-12-30 19:10 (UTC+8)
+> 每次代码改动推送时更新本文件。最后更新：2026-12-30 19:30 (UTC+8)
 
 ## 运行环境
 
 - NAS Docker 容器 `iptv-sniffer`（端口 9833），镜像 `iptv-sniff:custom` = `3f0ae2773516`（含 0e42ac1 重试修复）。
 - 上一版容器保留：`iptv-sniffer-prev-20261230-1850`（镜像 `221bb52b2077`）；更早：`-1611`（`c816378a76d8`）。回滚：stop+rm 新容器 → rename prev 回 `iptv-sniffer` → start。
-- 本地仓库 `E:\Github\iptv-sniff` main = `0e42ac1`（tree `ad8117c`），与 fork `389377616/iptv-sniff` main = `b4bb64f78f2ea6d7afbe0feaf510603daf1eef76` 一致。
+- 本地仓库 `E:\Github\iptv-sniff` main 与 fork `389377616/iptv-sniff` main 保持一致（当前：文档提交，见下）。
 
 ## 数据状态（截至 2026-12-30 18:50 部署后快照）
 
